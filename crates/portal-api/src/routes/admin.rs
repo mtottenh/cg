@@ -96,6 +96,10 @@ pub fn routes() -> Router<AppState> {
             "/tournaments/{tournament_id}/matches/{match_id}/diagnostics",
             get(tournaments::admin_match_diagnostics),
         )
+        .route(
+            "/tournaments/{tournament_id}/matches/{match_id}/lineups/rebuild",
+            post(tournaments::admin_rebuild_lineups),
+        )
         // Swiss next round generation
         .route(
             "/tournaments/{tournament_id}/generate-next-round",

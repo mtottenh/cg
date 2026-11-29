@@ -316,6 +316,7 @@ use utoipa_swagger_ui::SwaggerUi;
         tournaments::admin_reset_veto,
         tournaments::admin_retry_completion,
         tournaments::admin_match_diagnostics,
+        tournaments::admin_rebuild_lineups,
         // Match scheduling (proposal workflow)
         tournaments::propose_schedule,
         tournaments::accept_schedule_proposal,
@@ -958,6 +959,7 @@ use utoipa_swagger_ui::SwaggerUi;
             crate::admin_rescue::RosterCheckTeam,
             crate::admin_rescue::RosterCheckPlayer,
             crate::admin_rescue::CompletionRetryResponse,
+            crate::admin_rescue::LineupRebuildResponse,
             crate::admin_rescue::MatchDiagnosticsResponse,
             crate::admin_rescue::DiagnosticsVeto,
             crate::admin_rescue::DiagnosticsReservation,

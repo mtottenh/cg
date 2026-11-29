@@ -346,7 +346,7 @@ async fn test_veto_timeout_too_high() {
             "/v1/matches/00000000-0000-0000-0000-000000000000/veto",
             &json!({
                 "veto_format_id": "bo3_veto",
-                "timeout_seconds": 500  // More than maximum of 300
+                "timeout_seconds": 901  // More than maximum of 900
             }),
         )
         .await;

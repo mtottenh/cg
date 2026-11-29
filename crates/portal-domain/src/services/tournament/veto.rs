@@ -56,6 +56,26 @@ where
     default_timeout_seconds: u32,
 }
 
+/// Time a team has for one ban or pick unless the tournament sets
+/// `settings.veto_turn_seconds`. Five minutes: real captains confer with
+/// their team in voice before every ban, and 30 s was routinely too short.
+pub const DEFAULT_TURN_TIMEOUT_SECONDS: u32 = 300;
+
+/// Shortest and longest turn a tournament may configure.
+pub const TURN_TIMEOUT_RANGE: std::ops::RangeInclusive<u32> = 30..=900;
+
+/// The turn length a tournament configures (`settings.veto_turn_seconds`),
+/// or the default when it is unset, not a whole number, or out of range.
+#[must_use]
+pub fn turn_timeout_from_settings(settings: &serde_json::Value) -> u32 {
+    settings
+        .get("veto_turn_seconds")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| TURN_TIMEOUT_RANGE.contains(v))
+        .unwrap_or(DEFAULT_TURN_TIMEOUT_SECONDS)
+}
+
 impl<VSR, VAR, TMR> VetoService<VSR, VAR, TMR>
 where
     VSR: VetoSessionRepository,
@@ -70,7 +90,7 @@ where
             match_repo,
             format_provider: None,
             side_provider: None,
-            default_timeout_seconds: 30,
+            default_timeout_seconds: DEFAULT_TURN_TIMEOUT_SECONDS,
         }
     }
 
@@ -1041,5 +1061,35 @@ where
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod turn_timeout_tests {
+    use super::{DEFAULT_TURN_TIMEOUT_SECONDS, turn_timeout_from_settings};
+    use serde_json::json;
+
+    #[test]
+    fn default_is_five_minutes() {
+        assert_eq!(DEFAULT_TURN_TIMEOUT_SECONDS, 300);
+        assert_eq!(turn_timeout_from_settings(&json!({})), 300);
+    }
+
+    #[test]
+    fn tournament_setting_overrides_within_range() {
+        assert_eq!(turn_timeout_from_settings(&json!({"veto_turn_seconds": 120})), 120);
+        assert_eq!(turn_timeout_from_settings(&json!({"veto_turn_seconds": 30})), 30);
+        assert_eq!(turn_timeout_from_settings(&json!({"veto_turn_seconds": 900})), 900);
+    }
+
+    #[test]
+    fn invalid_or_out_of_range_falls_back_to_default() {
+        for v in [json!(5), json!(901), json!(-1), json!("120"), json!(12.5), json!(null)] {
+            assert_eq!(
+                turn_timeout_from_settings(&json!({ "veto_turn_seconds": v })),
+                300,
+                "{v}"
+            );
+        }
     }
 }

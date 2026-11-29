@@ -617,7 +617,15 @@ pub(crate) async fn ensure_veto_session(
 
     let session = match state
         .veto_service
-        .create_session(match_.id, &format, map_pool, None, side_mode)
+        .create_session(
+            match_.id,
+            &format,
+            map_pool,
+            Some(portal_domain::services::tournament::turn_timeout_from_settings(
+                &tournament.settings,
+            )),
+            side_mode,
+        )
         .await
     {
         Ok(session) => session,

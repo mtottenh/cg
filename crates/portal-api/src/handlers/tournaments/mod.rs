@@ -352,7 +352,15 @@ pub(super) async fn auto_create_veto_session(
     // Create the session
     let session = state
         .veto_service
-        .create_session(match_.id, &veto_format, map_pool, None, side_selection_mode)
+        .create_session(
+            match_.id,
+            &veto_format,
+            map_pool,
+            Some(portal_domain::services::tournament::turn_timeout_from_settings(
+                &tournament.settings,
+            )),
+            side_selection_mode,
+        )
         .await?;
 
     // Auto-start the session (begins coin flip phase)

@@ -620,7 +620,9 @@ impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
         .bind(limit)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| DomainError::internal(format!("Failed to find links missing a lineup: {e}")))?;
+        .map_err(|e| {
+            DomainError::internal(format!("Failed to find links missing a lineup: {e}"))
+        })?;
 
         rows.into_iter().map(link_row_to_domain).collect()
     }

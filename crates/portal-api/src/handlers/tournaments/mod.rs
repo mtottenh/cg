@@ -356,9 +356,11 @@ pub(super) async fn auto_create_veto_session(
             match_.id,
             &veto_format,
             map_pool,
-            Some(portal_domain::services::tournament::turn_timeout_from_settings(
-                &tournament.settings,
-            )),
+            Some(
+                portal_domain::services::tournament::turn_timeout_from_settings(
+                    &tournament.settings,
+                ),
+            ),
             side_selection_mode,
         )
         .await?;

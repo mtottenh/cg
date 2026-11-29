@@ -1077,14 +1077,30 @@ mod turn_timeout_tests {
 
     #[test]
     fn tournament_setting_overrides_within_range() {
-        assert_eq!(turn_timeout_from_settings(&json!({"veto_turn_seconds": 120})), 120);
-        assert_eq!(turn_timeout_from_settings(&json!({"veto_turn_seconds": 30})), 30);
-        assert_eq!(turn_timeout_from_settings(&json!({"veto_turn_seconds": 900})), 900);
+        assert_eq!(
+            turn_timeout_from_settings(&json!({"veto_turn_seconds": 120})),
+            120
+        );
+        assert_eq!(
+            turn_timeout_from_settings(&json!({"veto_turn_seconds": 30})),
+            30
+        );
+        assert_eq!(
+            turn_timeout_from_settings(&json!({"veto_turn_seconds": 900})),
+            900
+        );
     }
 
     #[test]
     fn invalid_or_out_of_range_falls_back_to_default() {
-        for v in [json!(5), json!(901), json!(-1), json!("120"), json!(12.5), json!(null)] {
+        for v in [
+            json!(5),
+            json!(901),
+            json!(-1),
+            json!("120"),
+            json!(12.5),
+            json!(null),
+        ] {
             assert_eq!(
                 turn_timeout_from_settings(&json!({ "veto_turn_seconds": v })),
                 300,

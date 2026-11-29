@@ -1024,7 +1024,8 @@ pub async fn diagnostics(
     ) {
         let demo_players_resolved = state
             .demo_service
-            .get_match_demos_with_data(match_id, false, None)
+            // `true`: the players are what is being checked (`false` strips them).
+            .get_match_demos_with_data(match_id, true, None)
             .await?
             .iter()
             .any(|d| d.players.iter().any(|p| p.player_id.is_some()));

@@ -101,8 +101,13 @@ impl LineupEnforcer {
     /// its season opted in (`league_seasons.lineup_required`). Demo lineups
     /// are built for every season (they show who played), so the checks
     /// below must not be run on a season that did not opt in.
-    pub async fn enforced_for_match(&self, match_id: TournamentMatchId) -> Result<bool, DomainError> {
-        self.lineup_repo.is_lineup_required_for_match(match_id).await
+    pub async fn enforced_for_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<bool, DomainError> {
+        self.lineup_repo
+            .is_lineup_required_for_match(match_id)
+            .await
     }
 
     /// Registered demo players whose side could not be inferred (§0b

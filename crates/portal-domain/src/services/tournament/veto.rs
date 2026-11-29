@@ -56,9 +56,11 @@ where
     default_timeout_seconds: u32,
 }
 
-/// Time a team has for one ban or pick unless the tournament sets
-/// `settings.veto_turn_seconds`. Five minutes: real captains confer with
-/// their team in voice before every ban, and 30 s was routinely too short.
+/// Default time a team has for one ban or pick.
+///
+/// A tournament can override it with `settings.veto_turn_seconds`. Five
+/// minutes: real captains confer with their team in voice before every ban,
+/// and 30 s was routinely too short.
 pub const DEFAULT_TURN_TIMEOUT_SECONDS: u32 = 300;
 
 /// Shortest and longest turn a tournament may configure.

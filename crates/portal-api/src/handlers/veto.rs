@@ -191,15 +191,14 @@ pub async fn create_veto_session(
     };
 
     // Turn length: request → tournament settings → the five-minute default.
-    let timeout_seconds = match req.timeout_seconds {
-        Some(t) => t,
-        None => {
-            let tournament = state
-                .tournament_service
-                .get_tournament(match_.tournament_id)
-                .await?;
-            portal_domain::services::tournament::turn_timeout_from_settings(&tournament.settings)
-        }
+    let timeout_seconds = if let Some(t) = req.timeout_seconds {
+        t
+    } else {
+        let tournament = state
+            .tournament_service
+            .get_tournament(match_.tournament_id)
+            .await?;
+        portal_domain::services::tournament::turn_timeout_from_settings(&tournament.settings)
     };
 
     let session = state

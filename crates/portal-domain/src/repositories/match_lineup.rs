@@ -96,9 +96,10 @@ pub trait MatchLineupRepository: Send + Sync {
         registration_id: TournamentRegistrationId,
     ) -> Result<Vec<portal_core::PlayerId>, DomainError>;
 
-    /// Whether the match's season opted into lineups
+    /// Whether the match's season enforces the lineup rules
     /// (`league_seasons.lineup_required`). `false` for a match with no season
-    /// (standalone tournament) — the pre-cutover default (§9).
+    /// (standalone tournament) — the pre-cutover default (§9). Demo lineups are
+    /// built for every season; this only gates their enforcement.
     async fn is_lineup_required_for_match(
         &self,
         match_id: TournamentMatchId,

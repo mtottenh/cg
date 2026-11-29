@@ -39,9 +39,9 @@ pub struct DemoResolvedPlayer {
 /// Implemented by `LineupService` and injected into `DemoService` so that when a
 /// demo is linked to a match, the per-map lineup is built from who actually
 /// played. Decoupled as a trait to avoid threading `LineupService`'s generics
-/// through `DemoService`. A no-op unless the season opted in
-/// (`league_seasons.lineup_required`), which keeps the pre-cutover path
-/// unchanged (§9).
+/// through `DemoService`. Runs for every season; only the enforcement of the
+/// lineup rules is opt-in (`league_seasons.lineup_required`, see the demo
+/// validator).
 #[async_trait::async_trait]
 pub trait DemoLineupMaterializer: Send + Sync {
     /// Build the demo lineup for `match_id` / `game_number` from the resolved
@@ -119,9 +119,7 @@ where
     }
 
     /// Materialize the demo lineup for a freshly-created link. Best-effort:
-    /// failures are logged, never fatal to the link. Self-gating: the
-    /// materializer no-ops unless the season requires lineups, so the
-    /// pre-cutover path is untouched.
+    /// failures are logged, never fatal to the link.
     ///
     /// ⚠️ Attribution is deliberately NOT touched here (§0b correction
     /// 2026-07-24): attribution follows registration — a registered player in
@@ -133,16 +131,16 @@ where
         demo: &Demo,
         match_id: TournamentMatchId,
         game_number: Option<i32>,
-    ) {
+    ) -> usize {
         let Some(materializer) = self.lineup_materializer.as_ref() else {
-            return;
+            return 0;
         };
 
         let players = match self.player_repo.find_by_demo(demo.id).await {
             Ok(p) => p,
             Err(e) => {
                 warn!(demo_id = %demo.id, error = %e, "Lineup materialize: failed to load demo players");
-                return;
+                return 0;
             }
         };
         let resolved: Vec<DemoResolvedPlayer> = players
@@ -159,12 +157,68 @@ where
             (Some(m.team1_name.clone()), Some(m.team2_name.clone()))
         });
 
-        if let Err(e) = materializer
+        let count = resolved.len();
+        if count == 0 {
+            return 0;
+        }
+        match materializer
             .materialize_from_demo(match_id, game_number, t1, t2, resolved)
             .await
         {
-            warn!(demo_id = %demo.id, match_id = %match_id, error = %e, "Lineup materialization failed");
+            Ok(()) => count,
+            Err(e) => {
+                warn!(demo_id = %demo.id, match_id = %match_id, error = %e, "Lineup materialization failed");
+                0
+            }
         }
+    }
+
+    /// Rebuild the demo-derived lineup of a match from every demo linked to
+    /// it. Returns (maps with a resolved player, players placed in total).
+    pub async fn rebuild_match_lineups(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<(usize, usize), DomainError> {
+        let mut maps = 0;
+        let mut players = 0;
+        for link in self.link_repo.find_by_match(match_id).await? {
+            let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
+                continue;
+            };
+            let n = self
+                .materialize_lineup(&demo, link.match_id, link.game_number)
+                .await;
+            if n > 0 {
+                maps += 1;
+                players += n;
+            }
+        }
+        info!(match_id = %match_id, maps, players, "Rebuilt demo lineups for match");
+        Ok((maps, players))
+    }
+
+    /// Build the missing demo-derived lineups for linked demos whose players
+    /// have been resolved, up to `limit` links. Returns how many links were
+    /// processed. Idempotent: a link whose lineup exists is not selected.
+    pub async fn backfill_demo_lineups(&self, limit: i64) -> Result<usize, DomainError> {
+        let links = self.link_repo.find_missing_demo_lineup(limit).await?;
+        let mut done = 0;
+        for link in &links {
+            let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
+                continue;
+            };
+            if self
+                .materialize_lineup(&demo, link.match_id, link.game_number)
+                .await
+                > 0
+            {
+                done += 1;
+            }
+        }
+        if done > 0 {
+            info!(done, candidates = links.len(), "Backfilled demo lineups");
+        }
+        Ok(done)
     }
 
     // =========================================================================
@@ -281,6 +335,19 @@ where
             }
             Ok(_) => {}
             Err(e) => warn!(demo_id = %id, error = %e, "Failed to resolve demo player identities"),
+        }
+
+        // A demo uploaded by the game server is linked to its match before it
+        // is parsed, when it has no players yet; build its lineup now that it
+        // has them. Best-effort, like the link-time path.
+        match self.link_repo.find_by_demo(id).await {
+            Ok(links) => {
+                for link in links {
+                    self.materialize_lineup(&demo, link.match_id, link.game_number)
+                        .await;
+                }
+            }
+            Err(e) => warn!(demo_id = %id, error = %e, "Failed to load demo links for lineup"),
         }
 
         // Attempt to auto-link the demo to a tournament match. Non-fatal:

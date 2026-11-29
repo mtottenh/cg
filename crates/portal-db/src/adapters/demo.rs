@@ -595,6 +595,36 @@ impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
         rows.into_iter().map(link_row_to_domain).collect()
     }
 
+    async fn find_missing_demo_lineup(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<DemoMatchLink>, DomainError> {
+        let rows = sqlx::query_as::<_, DemoMatchLinkRow>(
+            r"
+            SELECT l.* FROM demo_match_links l
+            WHERE EXISTS (
+                SELECT 1 FROM demo_players dp
+                WHERE dp.demo_id = l.demo_id AND dp.player_id IS NOT NULL
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM match_lineups ml
+                JOIN match_lineup_players mp ON mp.lineup_id = ml.id
+                WHERE ml.match_id = l.match_id
+                  AND mp.source = 'demo'
+                  AND mp.game_number IS NOT DISTINCT FROM l.game_number
+            )
+            ORDER BY l.linked_at
+            LIMIT $1
+            ",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::internal(format!("Failed to find links missing a lineup: {e}")))?;
+
+        rows.into_iter().map(link_row_to_domain).collect()
+    }
+
     async fn find_by_match_with_demos(
         &self,
         match_id: TournamentMatchId,

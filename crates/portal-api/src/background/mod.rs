@@ -168,6 +168,8 @@ pub struct LifecyclePassSummary {
     pub update_jobs_lost: u32,
     /// Demo upload attempts deleted past the retention window.
     pub demo_upload_attempts_pruned: u64,
+    /// Linked demos whose missing demo-derived lineup was built this pass.
+    pub demo_lineups_backfilled: u32,
     /// Errors encountered (each already logged; the pass continues).
     pub errors: u32,
 }
@@ -410,8 +412,31 @@ pub async fn run_lifecycle_pass(
         }
     }
 
+    // ------------------------------------------------------------------
+    // 10: demo lineup backfill. A linked demo whose players resolved but
+    //     whose match has no demo-derived lineup for that map (demos parsed
+    //     before lineups were built for every season, or a build that
+    //     failed) gets one. One indexed query; a no-op on almost every pass.
+    // ------------------------------------------------------------------
+    match state
+        .demo_service
+        .backfill_demo_lineups(DEMO_LINEUP_BACKFILL_BATCH)
+        .await
+    {
+        Ok(done) => {
+            summary.demo_lineups_backfilled = u32::try_from(done).unwrap_or(u32::MAX);
+        }
+        Err(e) => {
+            error!(error = %e, "lifecycle: demo lineup backfill failed");
+            summary.errors += 1;
+        }
+    }
+
     summary
 }
+
+/// Linked demos given a missing demo-derived lineup per lifecycle pass.
+const DEMO_LINEUP_BACKFILL_BATCH: i64 = 20;
 
 /// Transition one due match into its check-in window, stamp the deadline,
 /// and set up the veto session when the tournament configures one.

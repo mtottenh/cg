@@ -10,7 +10,9 @@
 //! leaves a `match_status_log` row naming the admin.
 
 use super::get_request_id;
-use crate::admin_rescue::{self, CompletionRetryResponse, MatchDiagnosticsResponse};
+use crate::admin_rescue::{
+    self, CompletionRetryResponse, LineupRebuildResponse, MatchDiagnosticsResponse,
+};
 use crate::dto::common::DataResponse;
 use crate::dto::responses::TournamentMatchResponse;
 use crate::error::{ApiError, ApiResult};
@@ -249,6 +251,47 @@ pub async fn admin_retry_completion(
     Ok(Json(DataResponse::new(outcome, request_id)))
 }
 
+/// Rebuild a match's lineups from its demos (admin).
+///
+/// Re-reads every demo linked to the match and replaces its per-map
+/// demo-derived lineup rows (who actually played). Declared lineups are
+/// untouched. Use it when the diagnostics report `lineups_missing`, or after
+/// fixing a player's Steam link.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/tournaments/{tournament_id}/matches/{match_id}/lineups/rebuild",
+    request_body = AdminRescueRequest,
+    params(
+        ("tournament_id" = String, Path, description = "Tournament ID"),
+        ("match_id" = String, Path, description = "Match ID")
+    ),
+    responses(
+        (status = 200, description = "Lineups rebuilt", body = DataResponse<LineupRebuildResponse>),
+        (status = 400, description = "Invalid request", body = ApiError),
+        (status = 401, description = "Unauthorized", body = ApiError),
+        (status = 403, description = "Forbidden", body = ApiError),
+        (status = 404, description = "Match not found", body = ApiError),
+    ),
+    security(("bearer_auth" = [])),
+    tag = "match_lifecycle"
+)]
+pub async fn admin_rebuild_lineups(
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+    perm_checker: PermissionChecker,
+    headers: HeaderMap,
+    Path((_tournament_id, match_id)): Path<(String, String)>,
+    ValidatedJson(req): ValidatedJson<AdminRescueRequest>,
+) -> ApiResult<Json<DataResponse<LineupRebuildResponse>>> {
+    let request_id = get_request_id(&headers);
+    require_admin(&perm_checker, &auth).await?;
+    let match_id = parse_match_id(&match_id)?;
+    let audit = audit(&auth, &req.reason)?;
+
+    let outcome = admin_rescue::rebuild_lineups(&state, match_id, &audit).await?;
+    Ok(Json(DataResponse::new(outcome, request_id)))
+}
+
 /// Diagnose a match (admin, read-only).
 ///
 /// One consistent read of the match and everything hanging off it — veto,
@@ -260,7 +303,8 @@ pub async fn admin_retry_completion(
 /// `veto_stalled`, `cancelled_by_no_show`, `forfeit_by_no_show`,
 /// `pick_ban_veto_complete_no_server`, `reservation_failed`,
 /// `reservation_stuck`, `reservation_live_match_terminal`, `roster_invalid`,
-/// `saga_failed`, `disputed_flag_stale`.
+/// `saga_failed`, `disputed_flag_stale`, `server_result_dropped`,
+/// `lineups_missing`.
 #[utoipa::path(
     get,
     path = "/v1/admin/tournaments/{tournament_id}/matches/{match_id}/diagnostics",

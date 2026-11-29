@@ -797,3 +797,112 @@ async fn test_check_in_action_item_appears_only_while_the_window_is_open() {
     assert!(items[0]["deadline"].is_string(), "{items:?}");
     assert!(items[0]["scheduled_at"].is_string(), "{items:?}");
 }
+
+/// A started two-player tournament whose matches get a bo1 veto, with the
+/// given tournament `settings`. Returns (tournament_id, match_id).
+async fn veto_tournament(
+    app: &TestApp,
+    slug: &str,
+    settings: serde_json::Value,
+) -> (String, String) {
+    let game_id = get_game_id(app.pool(), "cs2").await.to_string();
+    let response = app
+        .post_json(
+            "/v1/tournaments",
+            &json!({
+                "game_id": game_id,
+                "name": format!("Veto Turn {slug}"),
+                "slug": slug,
+                "format": "single_elimination",
+                "map_pool": portal_test::builders::DEFAULT_CS2_MAP_POOL,
+                "participant_type": "individual",
+                "min_participants": 2,
+                "max_participants": 4,
+                "registration_type": "open",
+                "scheduling_mode": "self_scheduled",
+                "default_match_format": "bo1",
+                "default_map_veto_format": "bo1_standard",
+                "settings": settings
+            }),
+        )
+        .await;
+    response.assert_status(StatusCode::CREATED);
+    let body: serde_json::Value = response.json();
+    let tournament_id = body["data"]["id"].as_str().unwrap().to_string();
+    app.post_auth(&format!("/v1/tournaments/{tournament_id}/publish"))
+        .await
+        .assert_status(StatusCode::OK);
+    app.post_auth(&format!(
+        "/v1/tournaments/{tournament_id}/open-registration"
+    ))
+    .await
+    .assert_status(StatusCode::OK);
+    let reg1 = crate::tournaments::register_player(app, &tournament_id, "P1").await;
+    crate::tournaments::approve_registration(app, &tournament_id, &reg1).await;
+    let (u2, p2) = crate::tournaments::create_test_player(app, &format!("{slug}_p2")).await;
+    crate::tournaments::insert_test_registration(app, &tournament_id, p2, u2, "P2").await;
+    app.post_json(
+        &format!("/v1/tournaments/{tournament_id}/seeding/auto"),
+        &json!({ "algorithm": "random" }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.post_auth(&format!("/v1/tournaments/{tournament_id}/start"))
+        .await
+        .assert_status(StatusCode::OK);
+    let body: serde_json::Value = app
+        .get(&format!("/v1/tournaments/{tournament_id}/matches"))
+        .await
+        .json();
+    let match_id = body["data"][0]["id"].as_str().unwrap().to_string();
+    (tournament_id, match_id)
+}
+
+/// Veto turns default to five minutes; a tournament's
+/// `settings.veto_turn_seconds` overrides that within 30-900 s, and anything
+/// else falls back to the default.
+#[tokio::test]
+async fn test_veto_sessions_get_the_tournament_turn_time() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let dev_user_id = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    assign_role_to_user(app.pool(), dev_user_id, "platform_admin").await;
+
+    for (slug, settings, expected) in [
+        ("veto-turn-default", json!({}), 300),
+        ("veto-turn-custom", json!({ "veto_turn_seconds": 120 }), 120),
+        (
+            "veto-turn-too-short",
+            json!({ "veto_turn_seconds": 5 }),
+            300,
+        ),
+        (
+            "veto-turn-not-a-number",
+            json!({ "veto_turn_seconds": "ninety" }),
+            300,
+        ),
+    ] {
+        let (tid, mid) = veto_tournament(&app, slug, settings).await;
+        schedule_at(&app, &tid, &mid, 5).await;
+        let summary = run_lifecycle_pass(&state, &test_config(), false).await;
+        assert_eq!(summary.errors, 0, "{slug}: {summary:?}");
+
+        let timeout: i32 = sqlx::query_scalar(
+            "SELECT timeout_seconds FROM veto_sessions WHERE match_id = $1::uuid",
+        )
+        .bind(&mid)
+        .fetch_one(app.pool())
+        .await
+        .unwrap();
+        assert_eq!(timeout, expected, "{slug}");
+
+        let body: serde_json::Value = app
+            .get_auth(&format!("/v1/matches/{mid}/veto"))
+            .await
+            .json();
+        assert_eq!(
+            body["data"]["session"]["timeout_seconds"], expected,
+            "{slug}"
+        );
+    }
+}

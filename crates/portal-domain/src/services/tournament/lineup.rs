@@ -274,16 +274,10 @@ where
         demo_team2_name: Option<String>,
         players: Vec<crate::services::demo::DemoResolvedPlayer>,
     ) -> Result<(), DomainError> {
-        // Opt-in gate (§9): do nothing unless the season requires lineups. This
-        // keeps the pre-cutover path (and the global attribution) unchanged.
-        if !self
-            .lineup_repo
-            .is_lineup_required_for_match(match_id)
-            .await?
-        {
-            return Ok(());
-        }
-
+        // Runs for every season: the lineup records who actually played, which
+        // the match page shows. Enforcing the §0.4 lineup rules on it stays
+        // opt-in (`league_seasons.lineup_required`), checked by the demo
+        // validator, so building the lineup changes no result or review.
         let match_ = self
             .match_repo
             .find_by_id(match_id)

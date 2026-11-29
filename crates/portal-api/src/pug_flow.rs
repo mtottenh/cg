@@ -42,6 +42,9 @@ use crate::websocket::messages::{
     LobbyBroadcast, VetoActionBroadcast, VetoCompleteBroadcast, WheelSpinBroadcast,
 };
 
+/// Seconds per ban/pick in a PUG veto.
+const PUG_VETO_TURN_SECONDS: u32 = 30;
+
 /// Suggested wheel animation length. Purely presentational; clients may
 /// clamp it, but every client uses the same value for the same spin.
 pub const WHEEL_SPIN_DURATION_MS: u32 = 5_500;
@@ -428,7 +431,9 @@ async fn materialize(
             match_.id,
             &format,
             map_pool.to_vec(),
-            None,
+            // PUG vetoes keep the quick 30 s turn; the five-minute default
+            // is for organised matches whose captains confer first.
+            Some(PUG_VETO_TURN_SECONDS),
             pug.side_selection_mode,
         )
         .await?;

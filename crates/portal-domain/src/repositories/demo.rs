@@ -148,6 +148,12 @@ pub trait DemoMatchLinkRepository: Send + Sync {
         match_id: TournamentMatchId,
     ) -> Result<Vec<DemoMatchLink>, DomainError>;
 
+    /// Links whose demo has players resolved to accounts but whose match has
+    /// no demo-derived lineup rows for the link's game number yet, oldest
+    /// first. Feeds the lineup backfill.
+    async fn find_missing_demo_lineup(&self, limit: i64)
+    -> Result<Vec<DemoMatchLink>, DomainError>;
+
     /// Find all links for a match with full demo and player data.
     ///
     /// Returns tuples of (link, demo, players) for each linked demo.

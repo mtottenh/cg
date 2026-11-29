@@ -821,6 +821,35 @@ pub async fn reload_server(
 // Completion retry
 // =============================================================================
 
+/// Result of rebuilding a match's lineups from its demos.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LineupRebuildResponse {
+    /// Maps (linked demos) that had players resolved to accounts.
+    pub maps: usize,
+    /// Players placed in a lineup, summed over maps.
+    pub players: usize,
+}
+
+/// Rebuild the demo-derived lineups of a match from every demo linked to it.
+/// Replaces each map's demo rows; declared lineups are untouched.
+pub async fn rebuild_lineups(
+    state: &AppState,
+    match_id: TournamentMatchId,
+    audit: &RescueAudit,
+) -> Result<LineupRebuildResponse, ApiError> {
+    load_match(state, match_id).await?;
+    let (maps, players) = state.demo_service.rebuild_match_lineups(match_id).await?;
+    tracing::info!(
+        %match_id,
+        admin_id = %audit.admin_id,
+        reason = %audit.reason,
+        maps,
+        players,
+        "Admin rebuilt match lineups from demos"
+    );
+    Ok(LineupRebuildResponse { maps, players })
+}
+
 /// Result of re-running a match's completion.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CompletionRetryResponse {
@@ -986,6 +1015,34 @@ pub async fn diagnostics(
     let match_ = load_match(state, match_id).await?;
     let snapshot = rescue_repo(state).snapshot(match_id).await?;
     let now = Utc::now();
+
+    // Demos with players resolved to accounts, but no demo-derived lineup:
+    // the match page cannot show who played until it is rebuilt.
+    let lineups_missing = if matches!(
+        match_.status,
+        S::InProgress | S::AwaitingResult | S::Completed | S::Disputed
+    ) {
+        let demo_players_resolved = state
+            .demo_service
+            // `true`: the players are what is being checked (`false` strips them).
+            .get_match_demos_with_data(match_id, true, None)
+            .await?
+            .iter()
+            .any(|d| d.players.iter().any(|p| p.player_id.is_some()));
+        let has_demo_rows = state
+            .lineup_service
+            .list_for_match(match_id)
+            .await?
+            .iter()
+            .any(|l| {
+                l.players
+                    .iter()
+                    .any(|p| p.source == portal_core::types::LineupSource::Demo)
+            });
+        demo_players_resolved && !has_demo_rows
+    } else {
+        false
+    };
 
     let veto_session = state
         .veto_service
@@ -1185,6 +1242,15 @@ pub async fn diagnostics(
                 server.participant2_score,
                 server.received_at.format("%H:%M")
             ),
+        ));
+    }
+
+    if lineups_missing {
+        problems.push(problem(
+            "lineups_missing",
+            "rebuild_lineups",
+            "The match's demos are processed but its lineups were not built from them, \
+             so the match page cannot show who played.",
         ));
     }
 

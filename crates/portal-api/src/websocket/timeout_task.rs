@@ -17,8 +17,10 @@ use tracing::{error, info, trace};
 use crate::state::AppState;
 use crate::websocket::{LobbyBroadcast, TimeoutWarningBroadcast, VetoLobbyManager};
 
-/// Thresholds (in seconds) at which to send warnings.
-const WARNING_THRESHOLDS: &[u32] = &[10, 5, 3, 2, 1];
+/// Thresholds (in seconds) at which to send warnings, smallest first. A turn
+/// lasts minutes (300 s by default), so a minute's, half a minute's and ten
+/// seconds' notice.
+const WARNING_THRESHOLDS: &[u32] = &[10, 30, 60];
 
 /// How often to check for timeout warnings (in milliseconds).
 const CHECK_INTERVAL_MS: u64 = 500;
@@ -142,40 +144,46 @@ async fn check_and_send_warnings(
 
         let seconds_remaining = seconds_remaining as u32;
 
-        // Check each threshold
-        for &threshold in WARNING_THRESHOLDS {
-            if seconds_remaining <= threshold
-                && tracker.should_send(&match_id, session.current_action_number, threshold)
-            {
-                // Get team info for the warning
-                let Some(current_team_reg_id) = session.current_team_turn else {
-                    continue;
-                };
+        // The tightest threshold the turn has reached decides; each is sent
+        // once per turn. A client that joins with 5 s left gets the 10 s
+        // warning only, not a burst of the 60/30/10 s ones.
+        let Some(threshold) = tightest_threshold(seconds_remaining) else {
+            continue;
+        };
+        if !tracker.should_send(&match_id, session.current_action_number, threshold) {
+            continue;
+        }
+        let Some(current_team_reg_id) = session.current_team_turn else {
+            continue;
+        };
 
-                // Send the warning. No team name (P-182): the deleted
-                // `get_team_name_for_registration` fabricated the literal
-                // "Current Team" for every registration, and clients resolve
-                // the name from session state by the registration id.
-                if let Some(lobby) = lobby_manager.get_lobby(&match_id) {
-                    trace!(
-                        "Sending timeout warning for match {} - {} seconds remaining",
-                        match_id, threshold
-                    );
+        // Send the warning. No team name (P-182): the deleted
+        // `get_team_name_for_registration` fabricated the literal
+        // "Current Team" for every registration, and clients resolve
+        // the name from session state by the registration id.
+        if let Some(lobby) = lobby_manager.get_lobby(&match_id) {
+            trace!(
+                "Sending timeout warning for match {} - {} seconds remaining",
+                match_id, seconds_remaining
+            );
 
-                    let () =
-                        lobby.broadcast(LobbyBroadcast::TimeoutWarning(TimeoutWarningBroadcast {
-                            seconds_remaining,
-                            current_team_registration_id: current_team_reg_id,
-                        }));
-                }
-
-                // Only send the lowest applicable threshold
-                break;
-            }
+            let () = lobby.broadcast(LobbyBroadcast::TimeoutWarning(TimeoutWarningBroadcast {
+                seconds_remaining,
+                current_team_registration_id: current_team_reg_id,
+            }));
         }
     }
 
     Ok(())
+}
+
+/// The smallest warning threshold a turn with `seconds_remaining` has
+/// reached, if any.
+fn tightest_threshold(seconds_remaining: u32) -> Option<u32> {
+    WARNING_THRESHOLDS
+        .iter()
+        .copied()
+        .find(|&t| seconds_remaining <= t)
 }
 
 /// Get all active match IDs from the lobby manager.
@@ -188,11 +196,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warns_at_a_minute_half_a_minute_and_ten_seconds() {
+        assert_eq!(tightest_threshold(300), None);
+        assert_eq!(tightest_threshold(61), None);
+        assert_eq!(tightest_threshold(60), Some(60));
+        assert_eq!(tightest_threshold(45), Some(60));
+        assert_eq!(tightest_threshold(30), Some(30));
+        assert_eq!(tightest_threshold(11), Some(30));
+        assert_eq!(tightest_threshold(10), Some(10));
+        assert_eq!(tightest_threshold(0), Some(10));
+    }
+
+    #[test]
     fn each_turn_gets_its_own_warnings() {
         let mut tracker = WarningTracker::new();
         let m = TournamentMatchId::new();
         assert!(tracker.should_send(&m, 1, 10));
         assert!(!tracker.should_send(&m, 1, 10), "once per turn");
+        assert!(tracker.should_send(&m, 1, 60), "each threshold once");
         assert!(tracker.should_send(&m, 2, 10), "the next turn warns again");
         tracker.clear_match(&m);
         assert!(tracker.should_send(&m, 2, 10));

@@ -97,13 +97,26 @@ impl LineupEnforcer {
         }
     }
 
+    /// Whether the §0.4 lineup rules are enforced for this match: only when
+    /// its season opted in (`league_seasons.lineup_required`). Demo lineups
+    /// are built for every season (they show who played), so the checks
+    /// below must not be run on a season that did not opt in.
+    pub async fn enforced_for_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<bool, DomainError> {
+        self.lineup_repo
+            .is_lineup_required_for_match(match_id)
+            .await
+    }
+
     /// Registered demo players whose side could not be inferred (§0b
     /// correction): resolved to an account but present in neither side's
     /// demo-derived lineup. They KEEP attribution — this only flags the
     /// ambiguous side for an admin to resolve via the review.
     ///
-    /// Self-gating: with no demo-source lineup for the match (season did not
-    /// opt in), nothing is flagged.
+    /// With no demo-source lineup for the match, nothing is flagged. Callers
+    /// check [`Self::enforced_for_match`] first.
     pub async fn sideless_registered(
         &self,
         match_id: TournamentMatchId,
@@ -145,8 +158,8 @@ impl LineupEnforcer {
     /// [`UnrecognizedPlayer`] so it RAISES the existing two-captain
     /// `roster_mismatch` review — it does NOT auto-void.
     ///
-    /// Self-gating: with no demo-source lineup (season did not opt in), there
-    /// are no players to check and nothing is raised.
+    /// With no demo-source lineup there are no players to check and nothing is
+    /// raised. Callers check [`Self::enforced_for_match`] first.
     pub async fn lineup_violations(
         &self,
         match_id: TournamentMatchId,
@@ -348,6 +361,10 @@ impl MatchDemoValidator for DemoValidatorAdapter {
             return Ok(Vec::new());
         }
 
+        // The lineup rules apply only on a season that opted in; demo lineups
+        // exist for every season (they show who played).
+        let enforce_lineups = self.enforcer.enforced_for_match(match_id).await?;
+
         let mut outcomes = Vec::new();
 
         for link_data in &demo_links {
@@ -395,11 +412,13 @@ impl MatchDemoValidator for DemoValidatorAdapter {
             // §0b correction: a registered player whose side could not be
             // inferred (in neither side's demo lineup) keeps attribution but is
             // flagged here so an admin resolves the side via the review.
-            unrecognized.extend(
-                self.enforcer
-                    .sideless_registered(match_id, &link_data.players)
-                    .await?,
-            );
+            if enforce_lineups {
+                unrecognized.extend(
+                    self.enforcer
+                        .sideless_registered(match_id, &link_data.players)
+                        .await?,
+                );
+            }
             if let Some(ref metadata) = demo.metadata {
                 // Extract claimed score for this game
                 let claimed_score = game_result.map_or(
@@ -468,7 +487,11 @@ impl MatchDemoValidator for DemoValidatorAdapter {
         // on the authoritative demo-derived lineup. Violations RAISE the review
         // (never auto-void). Attach to an existing outcome if any, else create a
         // synthetic one anchored to the first demo link so the review can fire.
-        let lineup_violations = self.enforcer.lineup_violations(match_id).await?;
+        let lineup_violations = if enforce_lineups {
+            self.enforcer.lineup_violations(match_id).await?
+        } else {
+            Vec::new()
+        };
         if !lineup_violations.is_empty() {
             if let Some(first) = outcomes.first_mut() {
                 first.unrecognized_players.extend(lineup_violations);

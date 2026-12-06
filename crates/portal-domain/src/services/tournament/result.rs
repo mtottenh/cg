@@ -94,6 +94,31 @@ fn check_map_ids(
     Ok(())
 }
 
+/// Where a server-sourced result claim's score came from (shown in the
+/// claim's notes, so the teams know what they are confirming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerClaimOrigin {
+    /// The game server reported the finished series (`series_end`, or its
+    /// own series score when asked after the webhook was lost).
+    GameServer,
+    /// The game server's final result was lost and the series was
+    /// reconstructed from the maps the portal recorded during it (and the
+    /// maps' demos).
+    RecordedMaps,
+}
+
+impl ServerClaimOrigin {
+    const fn note(self) -> &'static str {
+        match self {
+            Self::GameServer => "Automatically reported by the game server",
+            Self::RecordedMaps => {
+                "Reconstructed from the maps recorded during the series (and their demos); \
+                 the game server's final result never arrived"
+            }
+        }
+    }
+}
+
 /// Service for managing match result submissions.
 #[derive(Clone)]
 pub struct ResultService<RCR, TMR, TRR, DMLR, VSR, LTMR>
@@ -371,6 +396,7 @@ where
         participant2_score: i32,
         game_results: Vec<GameResultInput>,
         auto_confirm_at: chrono::DateTime<Utc>,
+        origin: ServerClaimOrigin,
     ) -> Result<ResultClaim, DomainError> {
         use portal_core::types::TournamentMatchStatus as S;
 
@@ -395,7 +421,7 @@ where
                 match_.status
             )));
         }
-        let mut notes = "Automatically reported by the game server".to_string();
+        let mut notes = origin.note().to_string();
         if let Some(existing) = self.claim_repo.find_current_by_match(match_id).await?
             && existing.is_pending()
         {
@@ -429,10 +455,12 @@ where
                 })
                 .unwrap_or_else(|| "a team".to_string());
             notes = format!(
-                "Automatically reported by the game server ({participant1_score}-{participant2_score}). \
+                "{} ({participant1_score}-{participant2_score}). \
                  It replaces {reporter}'s report of {}-{}; either team can dispute it before it \
                  confirms if the server is wrong.",
-                existing.claimed_participant1_score, existing.claimed_participant2_score
+                origin.note(),
+                existing.claimed_participant1_score,
+                existing.claimed_participant2_score
             );
             warn!(match_id = %match_id, claim_id = %existing.id,
                 "game server result disagrees with the reported result; the server's replaces it");

@@ -317,6 +317,12 @@ async fn test_reconciler_settles_a_clinched_series_from_recorded_maps() {
     assert_eq!(claim["claimed_participant1_score"], 2);
     assert_eq!(claim["claimed_participant2_score"], 0);
     assert_eq!(claim["claimed_winner_registration_id"], p1.to_string());
+    let notes = claim["submitter_notes"].as_str().unwrap_or_default();
+    assert!(
+        notes.starts_with("Reconstructed from the maps recorded"),
+        "{notes}"
+    );
+    assert!(!notes.contains("reported by the game server"), "{notes}");
 }
 
 /// Only one map was recorded in a best-of-three: nothing is clinched, so
@@ -356,7 +362,9 @@ async fn linked_demo(
     let game_id = get_game_id(app.pool(), "cs2").await;
     let demo = DemoBuilder::new()
         .game_id(game_id)
-        .file_name(format!("{match_id}-{game_number}.dem"))
+        .file_name(format!(
+            "{match_id}-{game_number}-{team1_score}-{team2_score}.dem"
+        ))
         .cs2_metadata(map, "team_1", "team_2", team1_score, team2_score)
         .build_persisted(app.pool())
         .await;
@@ -483,4 +491,196 @@ async fn test_reconciler_ignores_a_demo_it_cannot_map_to_the_teams() {
     .unwrap();
     assert!(winner.is_none());
     assert_eq!(reservation_state(&app, &match_id).await.0, "failed");
+}
+
+async fn game_row(
+    app: &TestApp,
+    match_id: &str,
+    game_number: i32,
+) -> (Option<i32>, Option<i32>, Option<uuid::Uuid>) {
+    sqlx::query_as(
+        "SELECT participant1_score, participant2_score, winner_registration_id \
+         FROM tournament_match_games WHERE match_id = $1::uuid AND game_number = $2",
+    )
+    .bind(match_id)
+    .bind(game_number)
+    .fetch_one(app.pool())
+    .await
+    .unwrap()
+}
+
+async fn claim_count(app: &TestApp, match_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM result_claims WHERE match_id = $1::uuid")
+        .bind(match_id)
+        .fetch_one(app.pool())
+        .await
+        .unwrap()
+}
+
+/// Map 1 recorded, map 2's demo linked with p1's players on `team_1`.
+async fn one_map_and_a_demo(
+    app: &TestApp,
+    state: &portal_api::state::AppState,
+    slug: &str,
+    demos: &[(i32, i32)],
+) -> (String, uuid::Uuid, uuid::Uuid) {
+    let (match_id, mid, token) = live_reservation(app, state, slug).await;
+    seed_games(state, &match_id, &["de_nuke", "de_ancient", "de_mirage"]).await;
+    assert_eq!(
+        post_event(app, &token, &map_result(mid, 0, 13, 5)).await,
+        StatusCode::OK
+    );
+    let (reg1, reg2) = participants(app, &match_id).await;
+    let (player1, player2) = (
+        registration_player(app, reg1).await,
+        registration_player(app, reg2).await,
+    );
+    for score in demos {
+        linked_demo(
+            app,
+            &match_id,
+            2,
+            "de_ancient",
+            *score,
+            &[
+                ("7201", "team_1", Some(player1)),
+                ("7202", "team_2", Some(player2)),
+            ],
+        )
+        .await;
+    }
+    (match_id, reg1, reg2)
+}
+
+/// A demo of a map that stopped part-way (7-3: an admin ended the match
+/// mid-map, or the map was restarted) is not a map result: map 2 stays
+/// open, nothing is clinched and the reservation fails as before.
+#[tokio::test]
+async fn test_reconciler_ignores_a_partial_demo() {
+    let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (match_id, _reg1, _reg2) =
+        one_map_and_a_demo(&app, &state, "settle-partial", &[(7, 3)]).await;
+
+    let _agent = idle_agent_for(&mut app, &state, &match_id).await;
+    silent_pass(&app, &state, &match_id).await;
+
+    assert_eq!(game_row(&app, &match_id, 2).await, (None, None, None));
+    let (status, reason) = reservation_state(&app, &match_id).await;
+    assert_eq!(status, "failed");
+    assert!(
+        reason
+            .unwrap_or_default()
+            .contains("after 1 finished map(s) (1-0"),
+        "the admin message stands"
+    );
+    assert_eq!(claim_count(&app, &match_id).await, 0);
+}
+
+/// Two demos of the same game — the aborted first attempt (7-3) and the
+/// replayed map that finished in overtime (16-14) — the longest is the map.
+#[tokio::test]
+async fn test_reconciler_prefers_the_longest_demo_of_a_game() {
+    let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (match_id, reg1, _reg2) =
+        one_map_and_a_demo(&app, &state, "settle-longest", &[(7, 3), (16, 14)]).await;
+
+    let _agent = idle_agent_for(&mut app, &state, &match_id).await;
+    silent_pass(&app, &state, &match_id).await;
+
+    assert_eq!(
+        game_row(&app, &match_id, 2).await,
+        (Some(16), Some(14), Some(reg1))
+    );
+    let (status, reason) = reservation_state(&app, &match_id).await;
+    assert_eq!(status, "completed", "{reason:?}");
+    let claim = server_claim(&app, &match_id).await;
+    assert_eq!(claim["claimed_participant1_score"], 2);
+    assert_eq!(claim["claimed_participant2_score"], 0);
+}
+
+/// The match was decided some other way while the reservation sat silent
+/// (its winner is set; a terminal status would have released the server
+/// earlier in the pass, but a decision can land between the two): the
+/// reconciler neither fills maps from demos nor submits a claim for it.
+#[tokio::test]
+async fn test_reconciler_leaves_a_decided_match_alone() {
+    let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (match_id, _reg1, reg2) =
+        one_map_and_a_demo(&app, &state, "settle-decided", &[(13, 4)]).await;
+    sqlx::query("UPDATE tournament_matches SET winner_registration_id = $2 WHERE id = $1::uuid")
+        .bind(&match_id)
+        .bind(reg2)
+        .execute(app.pool())
+        .await
+        .unwrap();
+
+    let _agent = idle_agent_for(&mut app, &state, &match_id).await;
+    silent_pass(&app, &state, &match_id).await;
+
+    assert_eq!(game_row(&app, &match_id, 2).await, (None, None, None));
+    assert_eq!(claim_count(&app, &match_id).await, 0);
+    let (status, p1, p2) = match_row(&app, &match_id).await;
+    assert_eq!((status.as_str(), p1, p2), ("in_progress", Some(1), Some(0)));
+    let winner: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT winner_registration_id FROM tournament_matches WHERE id = $1::uuid",
+    )
+    .bind(&match_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(winner, Some(reg2));
+}
+
+/// A resumed series plays one map per config, so MatchZy calls that map
+/// 0: its uploaded demo is linked to the game the config plays, not to
+/// game 1.
+#[tokio::test]
+async fn test_resumed_series_demo_links_the_resumed_game() {
+    use portal_domain::services::game_server::hash_token;
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (tournament_id, match_id, _r1, _r2) =
+        create_tournament_with_matches(&app, "resume-demo-link").await;
+    let game_id = get_game_id_str(&app).await;
+    let server_id = seed_available_server(&state, &game_id, "resume demo box").await;
+    let (reservation, _token) =
+        seed_allocated_reservation(&state, &match_id, &tournament_id, &game_id).await;
+    sqlx::query(
+        "UPDATE server_reservations \
+         SET match_config = '{\"num_maps\": 1, \"portal_resume\": {\"game_number\": 2}}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(reservation.id.as_uuid())
+    .execute(app.pool())
+    .await
+    .unwrap();
+    let demo_token = "cgm_demo_token_resume";
+    state
+        .game_server_registry
+        .set_demo_token(server_id, &hash_token(demo_token))
+        .await
+        .unwrap();
+
+    let status = app
+        .post_bytes_with_headers(
+            "/v1/gameserver/demos",
+            b"DEMOBYTES".to_vec(),
+            &[
+                ("authorization", &format!("Bearer {demo_token}")),
+                ("matchzy-filename", "resumed_map.dem"),
+                ("matchzy-matchid", &reservation.matchzy_id.to_string()),
+                ("matchzy-mapnumber", "0"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let game_number: Option<i32> = sqlx::query_scalar(
+        "SELECT l.game_number FROM demos d JOIN demo_match_links l ON l.demo_id = d.id \
+         WHERE d.file_name = 'resumed_map.dem' AND l.match_id = $1::uuid",
+    )
+    .bind(&match_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(game_number, Some(2));
 }

@@ -73,6 +73,7 @@ pub use registration::{RegistrationCounts, RegistrationService, initial_registra
 pub use registration_actor::{RegistrationActor, find_actor_registration, speaks_for_registration};
 pub use result::{
     MATCH_RESULT_OVERRIDE_ENTITY, MATCH_RESULT_OVERRIDE_FIELD, MapPoolProvider, ResultService,
+    ServerClaimOrigin,
 };
 pub use result_review::ResultReviewService;
 pub use saga::{Saga, SagaCoordinator, SagaDefinition, SagaResult, SagaStep};

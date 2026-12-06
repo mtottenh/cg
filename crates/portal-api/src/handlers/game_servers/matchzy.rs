@@ -367,7 +367,9 @@ async fn link_uploaded_demo(
         .link_to_match(
             demo_id,
             reservation.match_id,
-            map_number.map(|n| n + 1),
+            // MatchZy numbers maps within the config it was given: a
+            // resumed one-map config's map 0 is a later game of the series.
+            map_number.map(|n| crate::game_server_flow::game_number_for(&reservation, Some(n))),
             portal_core::types::DemoLinkType::AutoMatched,
             None,
         )

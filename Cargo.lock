@@ -3959,12 +3959,14 @@ name = "portal-db"
 version = "0.15.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "fake",
  "mockall",
  "portal-core",
  "portal-domain",
  "portal-test",
+ "ring",
  "serde",
  "serde_json",
  "sqlx",
@@ -3978,6 +3980,8 @@ dependencies = [
 name = "portal-discord"
 version = "0.15.1"
 dependencies = [
+ "chrono",
+ "reqwest",
  "serde_json",
 ]
 

@@ -29,6 +29,7 @@ pub mod entities;
 pub mod error;
 pub mod pool;
 pub mod repositories;
+pub mod secret_box;
 pub mod transaction;
 
 pub use adapters::{
@@ -64,6 +65,7 @@ pub use repositories::{
     ActionItem, ActionItemRepository, GameRepository, PermissionRepository, PlatformStats,
     RoleRepository, StatsRepository,
 };
+pub use secret_box::SecretBox;
 pub use transaction::{DbTransaction, Transactional, begin_transaction, with_transaction};
 
 /// Re-export sqlx types for convenience.

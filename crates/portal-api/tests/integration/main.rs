@@ -42,6 +42,7 @@ mod roster_release;
 mod round_robin_integrity;
 mod saga_lifecycle;
 mod server_console;
+mod server_password;
 mod standings_idempotency;
 mod steam_auth;
 mod steam_tracking;

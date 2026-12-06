@@ -280,6 +280,50 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
         server_id: GameServerId,
     ) -> Result<Option<ServerReservation>, DomainError>;
 
+    /// The live reservations holding any of these servers (admin list).
+    async fn list_live_by_servers(
+        &self,
+        server_ids: &[GameServerId],
+    ) -> Result<Vec<ServerReservation>, DomainError>;
+
+    /// The live `sv_password` matched at `at`: verdict `ok`, any mismatch
+    /// cleared, the automatic re-apply counter reset.
+    async fn record_password_match(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
+    /// The live `sv_password` did not match at `at`. A mismatch already
+    /// running keeps its `mismatch_since`.
+    async fn record_password_mismatch(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
+    /// Forget the verdict: the agent no longer reports the password.
+    async fn clear_password_check(&self, id: ServerReservationId) -> Result<(), DomainError>;
+
+    /// Atomically claim one automatic re-apply: only while the verdict is
+    /// a mismatch, fewer than `max_attempts` have been made, and none since
+    /// `not_since`. Returns the attempt's number (1-based), or `None` when
+    /// the claim is refused — so two racing heartbeats never both send.
+    async fn claim_password_fix(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+        not_since: DateTime<Utc>,
+        max_attempts: i32,
+    ) -> Result<Option<i32>, DomainError>;
+
+    /// Stamp a re-apply an admin sent (not counted as an automatic attempt).
+    async fn mark_password_reapplied(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
     /// `applying` substitution retry sweep support: not here — see
     /// [`MatchSubstitutionRepository::list_applying`].
     ///
@@ -485,7 +529,8 @@ pub trait MatchSubstitutionRepository: Send + Sync + 'static {
 pub struct CreateAdminServerCommand {
     pub server_id: GameServerId,
     pub reservation_id: Option<ServerReservationId>,
-    pub admin_user_id: UserId,
+    /// `None` for a command the portal sent on its own.
+    pub admin_user_id: Option<UserId>,
     pub kind: String,
     pub command: String,
     pub output: Option<String>,

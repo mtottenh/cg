@@ -22,7 +22,11 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_BUFFER: usize = 32;
 
 /// A command the portal sends to an agent (§5.2 protocol).
-#[derive(Debug, Clone)]
+///
+/// `Debug` is written by hand: `LoadMatch`/`LoadBackup` carry a bearer
+/// token and `SetPassword` the match password, none of which may reach a
+/// log line through `?command`.
+#[derive(Clone)]
 pub enum AgentCommand {
     /// Run `matchzy_loadmatch_url` with an auth header.
     LoadMatch {
@@ -65,6 +69,61 @@ pub enum AgentCommand {
     SetMatchzyOverrides {
         overrides: serde_json::Map<String, serde_json::Value>,
     },
+    /// Set `sv_password` and read it back (agent 0.4.0+). The agent answers
+    /// `{"applied": true, "verified": true|false|null}`.
+    SetPassword { password: String },
+}
+
+/// What `Debug` prints in place of a secret.
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for AgentCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoadMatch {
+                url, header_name, ..
+            } => f
+                .debug_struct("LoadMatch")
+                .field("url", url)
+                .field("header_name", header_name)
+                .field("header_value", &REDACTED)
+                .finish(),
+            Self::LoadBackup {
+                url, header_name, ..
+            } => f
+                .debug_struct("LoadBackup")
+                .field("url", url)
+                .field("header_name", header_name)
+                .field("header_value", &REDACTED)
+                .finish(),
+            Self::SetPassword { .. } => f
+                .debug_struct("SetPassword")
+                .field("password", &REDACTED)
+                .finish(),
+            Self::EndMatch => f.write_str("EndMatch"),
+            Self::Exec { command } => f.debug_struct("Exec").field("command", command).finish(),
+            Self::Status => f.write_str("Status"),
+            Self::RosterEdit { remove, add } => f
+                .debug_struct("RosterEdit")
+                .field("remove", remove)
+                .field("add", add)
+                .finish(),
+            Self::UpdateCheck => f.write_str("UpdateCheck"),
+            Self::UpdateStart { operation, job_id } => f
+                .debug_struct("UpdateStart")
+                .field("operation", operation)
+                .field("job_id", job_id)
+                .finish(),
+            Self::UpdateStatus => f.write_str("UpdateStatus"),
+            Self::UpdateAck { job_id } => {
+                f.debug_struct("UpdateAck").field("job_id", job_id).finish()
+            }
+            Self::SetMatchzyOverrides { overrides } => f
+                .debug_struct("SetMatchzyOverrides")
+                .field("overrides", overrides)
+                .finish(),
+        }
+    }
 }
 
 impl AgentCommand {
@@ -81,6 +140,7 @@ impl AgentCommand {
             Self::UpdateStatus => "update_status",
             Self::UpdateAck { .. } => "update_ack",
             Self::SetMatchzyOverrides { .. } => "set_matchzy_overrides",
+            Self::SetPassword { .. } => "set_password",
         }
     }
 
@@ -124,18 +184,31 @@ impl AgentCommand {
             Self::SetMatchzyOverrides { overrides } => {
                 Some(serde_json::json!({ "overrides": overrides }))
             }
+            Self::SetPassword { password } => Some(serde_json::json!({ "password": password })),
             Self::EndMatch | Self::Status | Self::UpdateCheck | Self::UpdateStatus => None,
         }
     }
 }
 
 /// Wire frame: portal → agent.
-#[derive(Debug, Serialize)]
+///
+/// `Debug` leaves `args` out: they can carry a bearer token or a password.
+#[derive(Serialize)]
 pub struct PortalCommandFrame {
     pub id: String,
     pub cmd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for PortalCommandFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortalCommandFrame")
+            .field("id", &self.id)
+            .field("cmd", &self.cmd)
+            .field("args", &self.args.as_ref().map(|_| REDACTED))
+            .finish()
+    }
 }
 
 /// Wire frame: agent → portal command result.
@@ -187,6 +260,32 @@ pub struct AgentHeartbeatFrame {
     /// Anything but an object reads as none.
     #[serde(default, deserialize_with = "lenient_object")]
     pub update_job: Option<serde_json::Value>,
+    /// Lowercase hex SHA-256 of the live `sv_password` (agent 0.4.0+).
+    #[serde(default, deserialize_with = "reported")]
+    pub sv_password_sha256: Reported<String>,
+}
+
+/// A heartbeat field that tells "not sent" (an older agent) apart from
+/// "sent as null" (the agent could not tell).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Reported<T> {
+    /// The field was not in the frame.
+    #[default]
+    Absent,
+    /// It was, as `null` or a value of the wrong type.
+    Unknown,
+    Value(T),
+}
+
+/// Present-and-valid reads as `Value`, present-but-null-or-wrong-type as
+/// `Unknown`; absence is the `Default` (`Absent`).
+fn reported<'de, D, T>(deserializer: D) -> Result<Reported<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).map_or(Reported::Unknown, Reported::Value))
 }
 
 /// Any JSON value; one that does not fit `T` reads as `T::default()`.
@@ -632,6 +731,65 @@ mod frame_tests {
         ));
         assert!(AgentMessage::parse(r#"{"neither":1}"#).is_err());
         assert!(AgentMessage::parse("not json").is_err());
+    }
+
+    #[test]
+    fn set_password_serializes_and_never_debugs_its_secret() {
+        let cmd = AgentCommand::SetPassword {
+            password: "s3cretpw42".into(),
+        };
+        assert_eq!(cmd.cmd_name(), "set_password");
+        assert_eq!(
+            cmd.args().unwrap(),
+            serde_json::json!({"password": "s3cretpw42"})
+        );
+        let debug = format!("{cmd:?}");
+        assert!(!debug.contains("s3cretpw42"), "{debug}");
+        assert!(debug.contains("redacted"), "{debug}");
+
+        for cmd in [
+            AgentCommand::LoadMatch {
+                url: "https://x/cfg".into(),
+                header_name: "Authorization".into(),
+                header_value: "Bearer cgm_topsecret".into(),
+            },
+            AgentCommand::LoadBackup {
+                url: "https://x/bk".into(),
+                header_name: "Authorization".into(),
+                header_value: "Bearer cgm_topsecret".into(),
+            },
+        ] {
+            let debug = format!("{cmd:?}");
+            assert!(!debug.contains("topsecret"), "{debug}");
+            assert!(debug.contains("https://x/"), "{debug}");
+        }
+
+        let frame = PortalCommandFrame {
+            id: "c1".into(),
+            cmd: "set_password".into(),
+            args: Some(serde_json::json!({"password": "s3cretpw42"})),
+        };
+        let debug = format!("{frame:?}");
+        assert!(!debug.contains("s3cretpw42"), "{debug}");
+    }
+
+    #[test]
+    fn the_password_fingerprint_tells_absent_from_null() {
+        let parse = |extra: &str| {
+            let text =
+                format!(r#"{{"type":"heartbeat","agent_version":"0.4.0","rcon_ok":true{extra}}}"#);
+            let AgentMessage::Heartbeat(hb) = AgentMessage::parse(&text).unwrap() else {
+                panic!("not a heartbeat");
+            };
+            hb.sv_password_sha256
+        };
+        assert_eq!(parse(""), Reported::Absent);
+        assert_eq!(parse(r#","sv_password_sha256":null"#), Reported::Unknown);
+        assert_eq!(parse(r#","sv_password_sha256":7"#), Reported::Unknown);
+        assert_eq!(
+            parse(r#","sv_password_sha256":"abc""#),
+            Reported::Value("abc".to_string())
+        );
     }
 
     #[test]

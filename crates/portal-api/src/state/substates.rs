@@ -317,6 +317,8 @@ pub struct GameServerState {
     pub demo_upload_attempt_repo: Arc<portal_db::PgDemoUploadAttemptRepository>,
     /// Game-server updates (the agent's update frames land here).
     pub updates: crate::game_server_updates::UpdateChannel,
+    /// Live `sv_password` verification (heartbeats).
+    pub password_checker: crate::game_server_password::PasswordChecker,
 }
 
 impl FromRef<AppState> for GameServerState {
@@ -331,6 +333,7 @@ impl FromRef<AppState> for GameServerState {
             server_event_repo: Arc::clone(&s.server_event_repo),
             demo_upload_attempt_repo: Arc::clone(&s.demo_upload_attempt_repo),
             updates: s.game_server_updates.clone(),
+            password_checker: s.password_checker.clone(),
         }
     }
 }

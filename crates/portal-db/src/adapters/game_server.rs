@@ -15,8 +15,8 @@ use portal_core::ids::{
 };
 use portal_core::types::{GameServerStatus, ReservationStatus, SubstitutionStatus};
 use portal_domain::entities::{
-    AdminServerCommand, AgentCertificate, GameServer, MatchSubstitution, ServerBooking,
-    ServerEvent, ServerReservation,
+    AdminServerCommand, AgentCertificate, GameServer, MatchSubstitution, PasswordCheck,
+    ServerBooking, ServerEvent, ServerReservation,
 };
 use portal_domain::repositories::{
     AdminServerCommandRepository, AgentCertRepository, CreateAdminServerCommand,
@@ -595,6 +595,13 @@ impl From<ServerReservationRow> for ServerReservation {
             completed_at: row.completed_at,
             failure_reason: row.failure_reason,
             retry_count: row.retry_count,
+            password_check: PasswordCheck {
+                checked_at: row.password_checked_at,
+                ok: row.password_ok,
+                mismatch_since: row.password_mismatch_since,
+                fix_attempts: row.password_fix_attempts,
+                last_fix_at: row.password_last_fix_at,
+            },
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -906,6 +913,117 @@ impl ServerReservationRepository for PgServerReservationRepository {
         .await
         .map_err(internal)?;
         Ok(row.map(ServerReservation::from))
+    }
+
+    async fn list_live_by_servers(
+        &self,
+        server_ids: &[GameServerId],
+    ) -> Result<Vec<ServerReservation>, DomainError> {
+        if server_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<uuid::Uuid> = server_ids.iter().map(GameServerId::as_uuid).collect();
+        let rows = sqlx::query_as::<_, ServerReservationRow>(
+            "SELECT * FROM server_reservations WHERE server_id = ANY($1) \
+             AND status IN ('pending','configuring','ready','live')",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(ServerReservation::from).collect())
+    }
+
+    async fn record_password_match(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE server_reservations SET password_checked_at = $2, password_ok = TRUE, \
+             password_mismatch_since = NULL, password_fix_attempts = 0 \
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn record_password_mismatch(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE server_reservations SET password_checked_at = $2, \
+             password_mismatch_since = CASE WHEN password_ok IS FALSE \
+                 THEN COALESCE(password_mismatch_since, $2) ELSE $2 END, \
+             password_ok = FALSE \
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn clear_password_check(&self, id: ServerReservationId) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE server_reservations SET password_ok = NULL, \
+             password_mismatch_since = NULL \
+             WHERE id = $1 AND (password_ok IS NOT NULL OR password_mismatch_since IS NOT NULL)",
+        )
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn claim_password_fix(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+        not_since: DateTime<Utc>,
+        max_attempts: i32,
+    ) -> Result<Option<i32>, DomainError> {
+        let attempt: Option<(i32,)> = sqlx::query_as(
+            "UPDATE server_reservations SET \
+                 password_fix_attempts = password_fix_attempts + 1, \
+                 password_last_fix_at = $2 \
+             WHERE id = $1 AND password_ok IS FALSE \
+               AND password_fix_attempts < $4 \
+               AND (password_last_fix_at IS NULL OR password_last_fix_at <= $3) \
+               AND status IN ('configuring','ready','live') \
+             RETURNING password_fix_attempts",
+        )
+        .bind(id.as_uuid())
+        .bind(at)
+        .bind(not_since)
+        .bind(max_attempts)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(attempt.map(|(n,)| n))
+    }
+
+    async fn mark_password_reapplied(
+        &self,
+        id: ServerReservationId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        sqlx::query("UPDATE server_reservations SET password_last_fix_at = $2 WHERE id = $1")
+            .bind(id.as_uuid())
+            .bind(at)
+            .execute(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(())
     }
 
     async fn count_pending_before(&self, before: DateTime<Utc>) -> Result<i64, DomainError> {
@@ -1469,7 +1587,7 @@ struct AdminServerCommandRow {
     id: uuid::Uuid,
     server_id: uuid::Uuid,
     reservation_id: Option<uuid::Uuid>,
-    admin_user_id: uuid::Uuid,
+    admin_user_id: Option<uuid::Uuid>,
     kind: String,
     command: String,
     output: Option<String>,
@@ -1484,7 +1602,7 @@ impl From<AdminServerCommandRow> for AdminServerCommand {
             id: AdminServerCommandId::from(row.id),
             server_id: GameServerId::from(row.server_id),
             reservation_id: row.reservation_id.map(ServerReservationId::from),
-            admin_user_id: UserId::from(row.admin_user_id),
+            admin_user_id: row.admin_user_id.map(UserId::from),
             kind: row.kind,
             command: row.command,
             output: row.output,
@@ -1524,7 +1642,7 @@ impl AdminServerCommandRepository for PgAdminServerCommandRepository {
         .bind(AdminServerCommandId::new().as_uuid())
         .bind(cmd.server_id.as_uuid())
         .bind(cmd.reservation_id.map(|r| r.as_uuid()))
-        .bind(cmd.admin_user_id.as_uuid())
+        .bind(cmd.admin_user_id.as_ref().map(UserId::as_uuid))
         .bind(cmd.kind)
         .bind(cmd.command)
         .bind(cmd.output)

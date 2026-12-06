@@ -86,7 +86,7 @@ pub use forfeit::{
 };
 pub use game_server::{
     AdminServerCommand, AgentCertificate, GameServer, HeartbeatUpdate, MatchSubstitution,
-    ServerBooking, ServerEvent, ServerReservation,
+    PasswordCheck, ServerBooking, ServerEvent, ServerReservation,
 };
 pub use game_server_update::{
     AgentUpdateReport, CAPABILITY_LGSM_UPDATE, GameServerUpdateJob, GameServerUpdateState,

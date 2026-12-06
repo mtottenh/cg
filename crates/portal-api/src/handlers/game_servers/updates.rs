@@ -800,7 +800,7 @@ async fn start_job(
     let audit_row = |ok: bool, output: String| CreateAdminServerCommand {
         server_id: server.id,
         reservation_id: None,
-        admin_user_id: auth.user_id,
+        admin_user_id: Some(auth.user_id),
         kind: format!("update:{operation}"),
         command: format!("update_start {operation} {}", job.id),
         output: Some(output),
@@ -1055,7 +1055,7 @@ pub async fn check_updates(
         .audit(CreateAdminServerCommand {
             server_id: id,
             reservation_id: None,
-            admin_user_id: auth.user_id,
+            admin_user_id: Some(auth.user_id),
             kind: "update:check".into(),
             command: "update_check".into(),
             output: Some(output),
@@ -1391,7 +1391,7 @@ pub async fn set_matchzy_overrides(
         .audit(CreateAdminServerCommand {
             server_id: id,
             reservation_id: None,
-            admin_user_id: auth.user_id,
+            admin_user_id: Some(auth.user_id),
             kind: "matchzy_overrides".into(),
             // Names only: values are settings, not secrets, but the row is
             // a trail of who changed what, not a second copy of the config.

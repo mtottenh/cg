@@ -86,6 +86,11 @@ pub struct ServerReservationRow {
     pub completed_at: Option<DateTime<Utc>>,
     pub failure_reason: Option<String>,
     pub retry_count: i32,
+    pub password_checked_at: Option<DateTime<Utc>>,
+    pub password_ok: Option<bool>,
+    pub password_mismatch_since: Option<DateTime<Utc>>,
+    pub password_fix_attempts: i32,
+    pub password_last_fix_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

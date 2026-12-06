@@ -5,11 +5,17 @@
 //! event ingestion.
 
 pub mod ca;
+pub mod password_check;
 pub mod registry;
 pub mod setup;
 pub mod updates;
 
 pub use ca::{AGENT_CERT_VALIDITY_DAYS, CertificateAuthority, GeneratedCa, IssuedCertificate};
+pub use password_check::{
+    PASSWORD_CHECK_MIN_AGENT, PASSWORD_FIX_MAX_ATTEMPTS, PASSWORD_FIX_MIN_INTERVAL_SECS,
+    agent_supports_password_check, password_check_state, password_checkable,
+    password_fingerprint_matches, settable_password,
+};
 pub use registry::{
     ENROLLMENT_TOKEN_TTL_HOURS, EnrollmentResult, GameServerRegistryService,
     HEARTBEAT_STALENESS_SECS, generate_enrollment_token, hash_token,

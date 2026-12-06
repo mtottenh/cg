@@ -356,7 +356,7 @@ impl UpdateChannel {
         self.audit(CreateAdminServerCommand {
             server_id: job.server_id,
             reservation_id: None,
-            admin_user_id,
+            admin_user_id: Some(admin_user_id),
             kind: format!("update_result:{}", job.operation),
             command: format!("update_result {} {}", job.operation, job.id),
             output: Some(output),

@@ -24,8 +24,8 @@ pub use evidence::{
     ParticipantEvidenceContext,
 };
 pub use game_server::{
-    AgentGamestate, GameServerStatus, ReservationKind, ReservationStatus, SubstitutionStatus,
-    UpdateJobStatus, UpdateJobTrigger, UpdateOperation,
+    AgentGamestate, GameServerStatus, PasswordCheckState, ReservationKind, ReservationStatus,
+    SubstitutionStatus, UpdateJobStatus, UpdateJobTrigger, UpdateOperation,
 };
 pub use league_team::{
     LeagueTeamInvitationStatus, LeagueTeamInvitationType, LeagueTeamMemberStatus, LeagueTeamRole,

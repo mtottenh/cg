@@ -408,7 +408,10 @@ pub async fn test_notification_settings(
         .notifier
         .post_to_discord(
             &url,
-            &format!("**{}** — Test message from the portal", tournament.name),
+            &format!(
+                "**{}** — Test message from the portal",
+                portal_discord::escape_markdown(&tournament.name)
+            ),
         )
         .await;
     Ok(Json(DataResponse::new(

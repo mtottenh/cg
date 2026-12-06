@@ -16,3 +16,17 @@ CREATE TABLE notification_channel_posts (
 
 CREATE INDEX idx_notification_channel_posts_created
     ON notification_channel_posts (created_at);
+
+-- Until now the in-app notification row was the "already posted" marker of a
+-- channel post. Carry those markers over, so an event that is repeated after
+-- this deploy (the lifecycle pass re-checks every tick) is not posted again.
+INSERT INTO notification_channel_posts (tournament_id, dedupe_key, created_at)
+SELECT n.tournament_id, n.dedupe_key, MIN(n.created_at)
+FROM notifications n
+WHERE n.tournament_id IS NOT NULL
+  AND n.dedupe_key IS NOT NULL
+  AND n.kind IN ('proposal_received', 'proposal_accepted', 'match_time_set',
+                 'checkin_open', 'checkin_reminder', 'server_ready',
+                 'server_assigned_from_queue', 'result_final')
+GROUP BY n.tournament_id, n.dedupe_key
+ON CONFLICT DO NOTHING;

@@ -3835,6 +3835,7 @@ dependencies = [
  "once_cell",
  "portal-core",
  "portal-db",
+ "portal-discord",
  "portal-domain",
  "portal-plugins",
  "portal-scanner",
@@ -3971,6 +3972,13 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "portal-discord"
+version = "0.15.1"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

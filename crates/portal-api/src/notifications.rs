@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use portal_db::PgNotificationRepository;
+use portal_discord::escape_markdown;
 use portal_domain::services::{DiscordPost, NotificationEvent, NotificationService};
 use tracing::{info, warn};
 
@@ -177,12 +178,18 @@ impl Delivery {
         match self.post_to_discord(&url, &content).await {
             Ok(()) => info!(tournament_id = %post.tournament_id, title = %post.title,
                 "Discord notification posted"),
-            Err(detail) => warn!(tournament_id = %post.tournament_id, title = %post.title,
-                %detail, "Discord notification not delivered"),
+            Err(detail) => {
+                // Give the claim back, so the next repeat of the event (the
+                // lifecycle pass re-checks every tick) can post it.
+                self.service.release_channel_post(&post).await;
+                warn!(tournament_id = %post.tournament_id, title = %post.title,
+                    %detail, "Discord notification not delivered");
+            }
         }
     }
 
-    /// One line: `**Tournament** — Title: body <link>`.
+    /// One line: `**Tournament** — Title: body <link>`. Every part but the
+    /// link is escaped: names in it are chosen by users.
     fn discord_text(&self, post: &DiscordPost) -> String {
         let link = self
             .public_url
@@ -191,7 +198,9 @@ impl Delivery {
             .unwrap_or_default();
         format!(
             "**{}** — {}: {}{link}",
-            post.tournament_name, post.title, post.body
+            escape_markdown(&post.tournament_name),
+            escape_markdown(&post.title),
+            escape_markdown(&post.body)
         )
     }
 
@@ -206,7 +215,10 @@ impl Delivery {
         let url = self.rewrite(url);
         let body = serde_json::json!({
             "content": content,
+            // No pings, whatever the text says.
             "allowed_mentions": { "parse": [] },
+            // SUPPRESS_EMBEDS: no link previews.
+            "flags": 4,
         });
         let mut retried = false;
         loop {

@@ -306,6 +306,22 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn release_channel_post(
+        &self,
+        tournament_id: TournamentId,
+        dedupe_key: &str,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "DELETE FROM notification_channel_posts WHERE tournament_id = $1 AND dedupe_key = $2",
+        )
+        .bind(tournament_id.as_uuid())
+        .bind(dedupe_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| db(&e))?;
+        Ok(())
+    }
+
     async fn delete_expired(
         &self,
         read_before: DateTime<Utc>,

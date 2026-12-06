@@ -78,7 +78,8 @@ fn note(title: &str, key: Option<&str>) -> NewNotification {
 }
 
 /// A local stand-in for Discord: records every post, answers 204, or 404
-/// when the webhook path contains `missing`.
+/// when the webhook path contains `missing`, or 500 to the first two posts
+/// to a path containing `fail2`.
 async fn discord_stub() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
     use axum::extract::Path;
     let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -90,9 +91,14 @@ async fn discord_stub() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
                 let recorded = Arc::clone(&recorded);
                 async move {
                     let missing = rest.contains("missing");
-                    recorded.lock().unwrap().push((rest, body));
+                    let mut recorded = recorded.lock().unwrap();
+                    let earlier = recorded.iter().filter(|(p, _)| *p == rest).count();
+                    let failing = rest.contains("fail2") && earlier < 2;
+                    recorded.push((rest, body));
                     if missing {
                         StatusCode::NOT_FOUND
+                    } else if failing {
+                        StatusCode::INTERNAL_SERVER_ERROR
                     } else {
                         StatusCode::NO_CONTENT
                     }
@@ -107,6 +113,10 @@ async fn discord_stub() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
     });
     (format!("http://{addr}"), seen)
 }
+
+/// Send what is waiting for Discord. Posts go out from a background task;
+/// callers wait on the stub for them.
+async fn deliver_channel_posts(_state: &AppState) {}
 
 // =============================================================================
 // Who is told what
@@ -764,4 +774,138 @@ async fn discord_follows_a_match_played_on_the_game_server() {
         assert_eq!(count_of(&list, kind), 0, "{list}");
     }
     assert_eq!(count_of(&list, "result_to_confirm"), 1, "{list}");
+}
+
+/// The proposal on a match, as the event that announced it.
+async fn proposal_event(app: &TestApp, mid: &str) -> portal_domain::services::NotificationEvent {
+    let (proposal_id, proposed_by) = sqlx::query_as::<_, (Uuid, Uuid)>(
+        "SELECT id, proposed_by_registration_id FROM schedule_proposals WHERE match_id = $1",
+    )
+    .bind(Uuid::parse_str(mid).unwrap())
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    portal_domain::services::NotificationEvent::ProposalReceived {
+        match_id: mid.parse::<TournamentMatchId>().unwrap(),
+        proposal_id: portal_core::ScheduleProposalId::from_uuid(proposal_id),
+        proposed_by: portal_core::TournamentRegistrationId::from_uuid(proposed_by),
+        counter: false,
+    }
+}
+
+/// A post Discord did not take is not marked as posted: the next time the
+/// event fires it is sent again, and then only once.
+#[tokio::test]
+async fn a_failed_channel_post_is_sent_when_the_event_repeats() {
+    let (app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (stub, seen) = discord_stub().await;
+    state.notifier.redirect_discord_for_tests(&stub);
+    let (tid, mid, _r1, _r2, _opponent) =
+        create_tournament_with_matches_and_opponent(&app, "notif-retry").await;
+    app.put_json(
+        &format!("/v1/admin/tournaments/{tid}/notification-settings"),
+        &json!({
+            "discord_enabled": true,
+            "discord_webhook_url": "https://discord.com/api/webhooks/4/fail2-token"
+        }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    let hits = |seen: &Arc<Mutex<Vec<(String, Value)>>>| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "4/fail2-token")
+            .count()
+    };
+
+    let when = Utc::now() + Duration::hours(30);
+    app.post_json(
+        &format!("/v1/tournaments/{tid}/matches/{mid}/schedule/propose"),
+        &json!({ "proposed_times": [when.to_rfc3339()] }),
+    )
+    .await
+    .assert_status(StatusCode::CREATED);
+    deliver_channel_posts(&state).await;
+    wait_for(5, || {
+        let n = hits(&seen);
+        async move { (n >= 2).then_some(()) }
+    })
+    .await;
+
+    // The lifecycle pass (or anything else) announces it again.
+    state.notifier.emit(proposal_event(&app, &mid).await).await;
+    deliver_channel_posts(&state).await;
+    wait_for(5, || {
+        let n = hits(&seen);
+        async move { (n >= 3).then_some(()) }
+    })
+    .await;
+
+    // Delivered now; a further repeat posts nothing.
+    state.notifier.emit(proposal_event(&app, &mid).await).await;
+    deliver_channel_posts(&state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(hits(&seen), 3);
+}
+
+/// Names are users' text: a team or tournament name cannot turn a channel
+/// post into a masked link, a bare link, a ping or formatting.
+#[tokio::test]
+async fn names_in_channel_posts_are_escaped() {
+    let (app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (stub, seen) = discord_stub().await;
+    state.notifier.redirect_discord_for_tests(&stub);
+    let (tid, mid, _r1, _r2, _opponent) =
+        create_tournament_with_matches_and_opponent(&app, "notif-escape").await;
+    sqlx::query("UPDATE tournaments SET name = $2 WHERE id = $1")
+        .bind(Uuid::parse_str(&tid).unwrap())
+        .bind("**Cup** @everyone")
+        .execute(app.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tournament_matches SET participant1_name = $2 WHERE id = $1")
+        .bind(Uuid::parse_str(&mid).unwrap())
+        .bind("[Click to claim prize](https://evil.example)")
+        .execute(app.pool())
+        .await
+        .unwrap();
+    app.put_json(
+        &format!("/v1/admin/tournaments/{tid}/notification-settings"),
+        &json!({
+            "discord_enabled": true,
+            "discord_webhook_url": "https://discord.com/api/webhooks/5/escape-token"
+        }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    state
+        .notifier
+        .emit(portal_domain::services::NotificationEvent::MatchTimeSet {
+            match_id: mid.parse::<TournamentMatchId>().unwrap(),
+            scheduled_at: Utc::now() + Duration::hours(30),
+        })
+        .await;
+    deliver_channel_posts(&state).await;
+    let content = wait_for(5, || {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .find(|(path, _)| path == "5/escape-token")
+                .map(|(_, body)| body["content"].as_str().unwrap().to_string())
+        }
+    })
+    .await;
+    assert!(
+        content.starts_with("**\\*\\*Cup\\*\\* @\u{200B}everyone**"),
+        "{content}"
+    );
+    assert!(
+        content.contains("\\[Click to claim prize\\]\\(https:\u{200B}//evil.example\\)"),
+        "{content}"
+    );
+    assert!(!content.contains("]("), "{content}");
+    assert!(!content.contains("https://evil"), "{content}");
 }

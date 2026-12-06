@@ -69,6 +69,14 @@ pub trait NotificationRepository: Send + Sync + 'static {
         dedupe_key: &str,
     ) -> Result<bool, DomainError>;
 
+    /// Undo [`claim_channel_post`](Self::claim_channel_post) after the post
+    /// could not be sent.
+    async fn release_channel_post(
+        &self,
+        tournament_id: TournamentId,
+        dedupe_key: &str,
+    ) -> Result<(), DomainError>;
+
     /// Delete read notifications older than `read_before`, and any older than
     /// `any_before`, along with channel-post records older than `any_before`.
     async fn delete_expired(

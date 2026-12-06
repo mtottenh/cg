@@ -230,10 +230,10 @@ impl<R: NotificationRepository> NotificationService<R> {
 
     /// Record the event for everyone it concerns.
     ///
-    /// Returns what to post to Discord when the event is one that goes there
-    /// and at least one person was newly notified (a repeat of an event that
-    /// was already announced posts nothing). The caller still has to
-    /// [`claim_channel_post`](Self::claim_channel_post) before posting.
+    /// Returns what to post to Discord when the event is one that goes there.
+    /// The caller still has to [`claim_channel_post`](Self::claim_channel_post)
+    /// before posting, which is what stops a repeat of an event that was
+    /// already posted.
     /// Never fails: errors are logged.
     pub async fn notify(&self, event: NotificationEvent) -> Option<DiscordPost> {
         match self.try_notify(&event).await {
@@ -275,11 +275,11 @@ impl<R: NotificationRepository> NotificationService<R> {
                 match_id: Some(ctx.match_id),
                 dedupe_key: Some(draft.dedupe_key.clone()),
             };
-            let written = self.repo.insert_for_users(&users, &new).await?;
-            if written.is_empty() {
-                // Everyone already has it: a repeat of an announced event.
-                return Ok(None);
-            }
+            // A repeat of an event everyone already has writes nothing. The
+            // channel post is still returned: the channel keeps its own record
+            // of what it was sent (`claim_channel_post`), and a post whose
+            // send failed must get another chance when the event repeats.
+            self.repo.insert_for_users(&users, &new).await?;
         }
         if !draft.kind.goes_to_discord() {
             return Ok(None);
@@ -309,6 +309,19 @@ impl<R: NotificationRepository> NotificationService<R> {
                     "could not record the channel post");
                 false
             }
+        }
+    }
+
+    /// Forget that `post` was sent, after sending it failed, so a repeat of
+    /// the event posts it. Errors are logged.
+    pub async fn release_channel_post(&self, post: &DiscordPost) {
+        if let Err(e) = self
+            .repo
+            .release_channel_post(post.tournament_id, &post.dedupe_key)
+            .await
+        {
+            warn!(tournament_id = %post.tournament_id, error = %e,
+                "could not release the channel post");
         }
     }
 

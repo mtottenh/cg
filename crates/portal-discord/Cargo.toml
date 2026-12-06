@@ -1,0 +1,13 @@
+[package]
+name = "portal-discord"
+description = "Discord adapter for the Gaming Portal: message rendering, markdown escaping, webhook client and rate limiting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

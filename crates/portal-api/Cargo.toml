@@ -15,6 +15,7 @@ test-utils = []
 portal-core = { path = "../portal-core" }
 portal-domain = { path = "../portal-domain" }
 portal-db = { path = "../portal-db" }
+portal-discord = { path = "../portal-discord" }
 sqlx = { workspace = true }
 reqwest = { workspace = true }
 portal-plugins = { path = "../portal-plugins" }

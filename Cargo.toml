@@ -7,6 +7,7 @@ members = [
     "crates/portal-cache",
     "crates/portal-storage",
     "crates/portal-api",
+    "crates/portal-discord",
     "crates/portal-plugins",
     "crates/portal-test",
     "crates/portal-app",

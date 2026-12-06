@@ -320,6 +320,35 @@ impl fmt::Display for AgentGamestate {
     }
 }
 
+/// The portal's verdict on a reservation's live `sv_password`
+/// (docs/server-console-design.md §5.6).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordCheckState {
+    /// The live value matched the reservation's connect password.
+    Ok,
+    /// It did not: players holding the site's password are refused.
+    Mismatch,
+    /// Not checked yet, or the agent could not read the value.
+    #[default]
+    Unknown,
+    /// The agent is too old to report it (before 0.4.0).
+    Unsupported,
+}
+
+impl fmt::Display for PasswordCheckState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ok => "ok",
+            Self::Mismatch => "mismatch",
+            Self::Unknown => "unknown",
+            Self::Unsupported => "unsupported",
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

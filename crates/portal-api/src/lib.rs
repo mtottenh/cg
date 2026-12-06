@@ -35,6 +35,7 @@ pub mod openapi;
 pub mod pug_flow;
 pub mod result_settlement;
 pub mod routes;
+pub mod series_recovery;
 pub mod state;
 pub mod steam_openid;
 pub mod steam_workshop;

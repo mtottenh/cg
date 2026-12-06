@@ -772,7 +772,7 @@ fn resume_point(
 /// MatchZy numbers maps from 0 within the config it was given. A whole-
 /// series config plays game `map_number + 1`; a resumed one-map config
 /// plays the game recorded under [`RESUME_KEY`].
-fn game_number_for(reservation: &ServerReservation, map_number: Option<i32>) -> i32 {
+pub(crate) fn game_number_for(reservation: &ServerReservation, map_number: Option<i32>) -> i32 {
     let map_number = map_number.unwrap_or(0);
     match resumed_game_number(reservation) {
         Some(first) => first + map_number,
@@ -1074,14 +1074,15 @@ async fn process_event(
         }
         "round_end" => {
             state.server_reservation_repo.touch(reservation.id).await?;
-            broadcast_live_score(state, reservation, &event.payload);
+            broadcast_live_score(state, reservation, &event.payload, None);
             // Halftime-blocked roster edits retry on the next round (§6.8).
             retry_applying_substitutions(state, reservation).await;
         }
         "map_result" => {
             state.server_reservation_repo.touch(reservation.id).await?;
             apply_map_result(state, reservation, event).await?;
-            broadcast_live_score(state, reservation, &event.payload);
+            let maps_won = record_series_progress(state, reservation.match_id).await;
+            broadcast_live_score(state, reservation, &event.payload, maps_won);
         }
         "series_end" => {
             apply_series_end(state, reservation, event).await?;
@@ -1143,6 +1144,40 @@ async fn apply_map_result(
             .await?;
     }
     Ok(())
+}
+
+/// Persist the series tally (maps won, from the recorded game rows) on the
+/// match while it is still being played, so the match shows `1-0` after the
+/// first map instead of `0-0` until `series_end`. Never decides the match —
+/// `series_end` (or an entered result) stays the authority for that.
+/// Best effort: returns the tally, or `None` when it could not be read.
+async fn record_series_progress(
+    state: &AppState,
+    match_id: TournamentMatchId,
+) -> Option<(i32, i32)> {
+    let match_ = get_match(state, match_id).await.ok()?;
+    let games = state
+        .tournament_match_game_repo
+        .list_by_match(match_id)
+        .await
+        .ok()?;
+    let (_, p1, p2) = tally_finished_maps(
+        games.iter().map(|g| g.winner_registration_id),
+        match_.participant1_registration_id,
+        match_.participant2_registration_id,
+    );
+    let tally = (
+        i32::try_from(p1).unwrap_or(i32::MAX),
+        i32::try_from(p2).unwrap_or(i32::MAX),
+    );
+    if let Err(e) = state
+        .tournament_match_repo
+        .set_series_progress(match_id, tally.0, tally.1)
+        .await
+    {
+        tracing::warn!(match_id = %match_id, error = %e, "could not record the series tally");
+    }
+    Some(tally)
 }
 
 async fn apply_series_end(
@@ -1227,6 +1262,19 @@ async fn apply_series_end(
                 .unwrap_or(DEFAULT_AUTO_CONFIRM_MINUTES),
         );
 
+    // A series settled from the portal's own record (the reconciler's
+    // synthetic series_end) says so in the claim, not "reported by the
+    // game server".
+    let origin = if event
+        .payload
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        == Some("recorded_maps")
+    {
+        portal_domain::services::tournament::ServerClaimOrigin::RecordedMaps
+    } else {
+        portal_domain::services::tournament::ServerClaimOrigin::GameServer
+    };
     let has_game_rows = !game_results.is_empty();
     let mut claim = state
         .result_service
@@ -1237,6 +1285,7 @@ async fn apply_series_end(
             s2,
             game_results,
             auto_confirm_at,
+            origin,
         )
         .await;
     // MatchZy does not retry webhooks: one lost `map_result` leaves the
@@ -1256,6 +1305,7 @@ async fn apply_series_end(
                 s2,
                 Vec::new(),
                 auto_confirm_at,
+                origin,
             )
             .await;
     }
@@ -1428,6 +1478,7 @@ fn broadcast_live_score(
     state: &AppState,
     reservation: &ServerReservation,
     payload: &serde_json::Value,
+    maps_won: Option<(i32, i32)>,
 ) {
     let (s1, s2) = team_scores(payload);
     if let Some(lobby) = state.veto_lobby_manager.get_lobby(&reservation.match_id) {
@@ -1441,6 +1492,7 @@ fn broadcast_live_score(
             round_number: payload
                 .get("round_number")
                 .and_then(serde_json::Value::as_i64),
+            maps_won,
         }));
     }
 }
@@ -1901,7 +1953,8 @@ async fn reconcile_stale(
     };
     let scores = (series("team1"), series("team2"));
     tracing::warn!(reservation_id = %reservation.id, gamestate, ?scores,
-        "reconciling silent reservation");
+        "reconciling silent reservation (webhooks lost? 429s on game-server routes are logged \
+         and counted in portal_api_rate_limited_total)");
 
     if let (Some(s1), Some(s2)) = scores
         && s1 != s2
@@ -1920,8 +1973,49 @@ async fn reconcile_stale(
         return Ok(true);
     }
 
+    // The server holds no series any more and reported no score (MatchZy
+    // resets once a series ends). Settle from what the portal recorded,
+    // after recovering lost map results from their demos: a participant
+    // who has clinched the series wins it exactly as series_end would have
+    // said.
+    match settle_from_recorded_maps(state, reservation).await? {
+        RecordedSeries::Settled => return Ok(true),
+        RecordedSeries::WaitForDemo => {
+            state.server_reservation_repo.touch(reservation.id).await?;
+            return Ok(false);
+        }
+        RecordedSeries::AlreadyOver { decided } => {
+            // Not a failure and nothing for an admin to reload: the match
+            // is over. Release quietly with a neutral reason.
+            let (status, label, reason) = if decided {
+                (
+                    ReservationStatus::Completed,
+                    "completed",
+                    "the match was already decided",
+                )
+            } else {
+                (
+                    ReservationStatus::Cancelled,
+                    "cancelled",
+                    "the match already ended",
+                )
+            };
+            state
+                .server_reservation_repo
+                .release(reservation.id, status, Some(reason))
+                .await?;
+            broadcast_assignment(state, reservation.match_id, label, None, None);
+            return Ok(true);
+        }
+        RecordedSeries::Undecided => {}
+    }
+
     // The server holds no series any more (it restarted, or the match was
-    // ended on it) and reported no result. Maps that finished before that
+    // ended on it) and reported no result. Not retried later: a demo that
+    // finishes parsing after this point does not settle the series on its
+    // own — the admin reloads or enters the result (a later-pass demo
+    // fallback for failed reservations is deliberately out of scope).
+    // Maps that finished before that
     // keep their rows; say how far the series got so the admin can decide
     // between reloading it and entering the result.
     let reason = match series_so_far(state, reservation).await {
@@ -1939,6 +2033,89 @@ async fn reconcile_stale(
         .await?;
     broadcast_assignment(state, reservation.match_id, "failed", None, Some(&reason));
     Ok(true)
+}
+
+/// What the portal's own record of a silent series supports.
+enum RecordedSeries {
+    /// A participant clinched it: settled through a synthetic `series_end`.
+    Settled,
+    /// Not decided yet, but a demo for an open map is still being parsed.
+    WaitForDemo,
+    /// Not decided: needs an admin.
+    Undecided,
+    /// The match was decided (`decided`) or ended without a result
+    /// elsewhere: release the reservation, nothing to settle.
+    AlreadyOver { decided: bool },
+}
+
+/// Settle a series the server no longer holds from the maps the portal
+/// recorded — filling maps whose `map_result` was lost from their demos
+/// first ([`crate::series_recovery`]). Settles only when one participant
+/// has clinched (won more than half the maps of the format).
+async fn settle_from_recorded_maps(
+    state: &AppState,
+    reservation: &ServerReservation,
+) -> Result<RecordedSeries, DomainError> {
+    let match_ = get_match(state, reservation.match_id).await?;
+    if match_.status.is_terminal() || match_.winner_registration_id.is_some() {
+        // Decided or ended some other way (an admin entered the result, a
+        // forfeit, a cancel): the recorded maps must not reopen it — no
+        // game rows filled, no claim. The reservation is simply released.
+        tracing::info!(reservation_id = %reservation.id, match_id = %reservation.match_id,
+            status = %match_.status, "silent series' match is already over; not settling it");
+        let decided = match_.status.is_decided() || match_.winner_registration_id.is_some();
+        return Ok(RecordedSeries::AlreadyOver { decided });
+    }
+    let mut games = state
+        .tournament_match_game_repo
+        .list_by_match(reservation.match_id)
+        .await?;
+    let rules = crate::series_recovery::MapWinRules::from_cvars(
+        reservation
+            .match_config
+            .as_ref()
+            .and_then(|config| config.get("cvars")),
+    );
+    let fill =
+        crate::series_recovery::fill_lost_maps_from_demos(state, &match_, &games, rules).await;
+    if fill.filled > 0 {
+        games = state
+            .tournament_match_game_repo
+            .list_by_match(reservation.match_id)
+            .await?;
+        record_series_progress(state, reservation.match_id).await;
+    }
+    let (_, p1, p2) = tally_finished_maps(
+        games.iter().map(|g| g.winner_registration_id),
+        match_.participant1_registration_id,
+        match_.participant2_registration_id,
+    );
+    let (p1, p2) = (
+        i32::try_from(p1).unwrap_or(i32::MAX),
+        i32::try_from(p2).unwrap_or(i32::MAX),
+    );
+    let wins_required = match_.match_format.wins_required();
+    if (p1 >= wins_required) != (p2 >= wins_required) {
+        tracing::warn!(reservation_id = %reservation.id, match_id = %reservation.match_id,
+            p1, p2, demo_filled = fill.filled,
+            "series_end was lost; settling the clinched series from the recorded maps");
+        let synthetic = serde_json::json!({
+            "event": "series_end",
+            "matchid": reservation.matchzy_id,
+            "team1_series_score": p1,
+            "team2_series_score": p2,
+            "reconciled": true,
+            "source": "recorded_maps",
+        });
+        ingest_server_event(state, reservation, synthetic).await?;
+        return Ok(RecordedSeries::Settled);
+    }
+    if fill.waiting {
+        tracing::info!(reservation_id = %reservation.id,
+            "silent series undecided; waiting for a linked demo to finish parsing");
+        return Ok(RecordedSeries::WaitForDemo);
+    }
+    Ok(RecordedSeries::Undecided)
 }
 
 /// Finished maps recorded for the match: (count, won by participant 1,

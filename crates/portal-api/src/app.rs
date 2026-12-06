@@ -225,7 +225,7 @@ pub fn try_create_app(state: AppState) -> Result<Router, AppConfigError> {
 
     Ok(Router::new()
         // API routes under /v1
-        .nest("/v1", api_routes())
+        .nest("/v1", api_routes(&state))
         // Swagger UI at /swagger-ui (also serves /api-docs/openapi.json)
         .merge(swagger_routes())
         // Uploads: PUT for evidence, GET served statically

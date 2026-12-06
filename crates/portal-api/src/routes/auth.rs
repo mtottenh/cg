@@ -28,89 +28,94 @@
 //!
 //! # Tuning
 //!
-//! Defaults: 20 req/s burst, 5 req/s sustained. Generous enough that
-//! integration tests (which hammer login/register) don't trip the limiter,
-//! tight enough that a single IP can't spam a millions-long credential
-//! dictionary. Override via:
+//! Two independent per-IP buckets:
 //!
-//! * `PORTAL_AUTH_RATE_BURST` — burst size (requests)
-//! * `PORTAL_AUTH_RATE_PER_SECOND` — sustained rate (requests per second)
+//! * **Credential endpoints** (`/login`, `/register`) — the brute-force and
+//!   Argon2 surface. Default: a burst of 20, then 1 req/s sustained. Enough
+//!   for a LAN event behind one address to sign in, far too slow to walk a
+//!   credential dictionary. Override with `PORTAL_AUTH_LOGIN_RATE_BURST` /
+//!   `PORTAL_AUTH_LOGIN_RATE_PER_SECOND`.
+//! * **Everything else** (`/refresh`, `/logout*`, Steam sign-in) — default
+//!   burst 20, 5 req/s sustained. A browser full of tabs refreshing tokens
+//!   must not be throttled by someone hammering `/login` from the same
+//!   address. Override with `PORTAL_AUTH_RATE_BURST` /
+//!   `PORTAL_AUTH_RATE_PER_SECOND`.
+//!
+//! Rates are requests per second; fractions are allowed (`0.2` = one
+//! request every 5 s).
+//!
+//! Until 2026-12 the rate was handed to `tower_governor`'s `per_second`,
+//! which reads it as a replenish INTERVAL in seconds — the documented
+//! "5 req/s" was really one request every 5 s. See `routes/rate_limit.rs`.
 
+use super::rate_limit::{RateLimit, limit_per_ip, trust_forwarded_for};
 use crate::handlers::{auth, steam_auth};
 use crate::state::AppState;
 use axum::Router;
 use axum::routing::{get, post};
-use std::sync::Arc;
-use tower_governor::GovernorLayer;
-use tower_governor::governor::GovernorConfigBuilder;
-use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
-const DEFAULT_BURST: u32 = 20;
-const DEFAULT_PER_SECOND: u64 = 5;
+/// `/refresh`, `/logout*`, Steam sign-in.
+const DEFAULT_LIMIT: RateLimit = RateLimit {
+    burst: 20,
+    per_second: 5.0,
+};
 
-/// Whether to key the rate limiter on forwarded headers instead of the TCP
-/// peer address. Off unless explicitly enabled — see the module docs.
-fn trust_forwarded_for() -> bool {
-    std::env::var("PORTAL_TRUST_FORWARDED_FOR")
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            v == "true" || v == "1" || v == "yes"
-        })
-        .unwrap_or(false)
+/// `/login`, `/register`: the credential (brute-force, Argon2) surface.
+pub const DEFAULT_LOGIN_LIMIT: RateLimit = RateLimit {
+    burst: 20,
+    per_second: 1.0,
+};
+
+/// The `/login` + `/register` limit from `PORTAL_AUTH_LOGIN_RATE_*`, or
+/// [`DEFAULT_LOGIN_LIMIT`].
+#[must_use]
+pub fn login_limit_from_env() -> RateLimit {
+    RateLimit::from_env(
+        "PORTAL_AUTH_LOGIN_RATE_BURST",
+        "PORTAL_AUTH_LOGIN_RATE_PER_SECOND",
+        DEFAULT_LOGIN_LIMIT,
+    )
 }
 
-/// The rate-limited auth endpoints, without the limiter layer.
-fn auth_routes() -> Router<AppState> {
+/// The credential endpoints, without the limiter layer.
+fn credential_routes() -> Router<AppState> {
     Router::new()
         .route("/register", post(auth::register))
         .route("/login", post(auth::login))
+}
+
+/// The other rate-limited auth endpoints, without the limiter layer.
+fn session_routes() -> Router<AppState> {
+    Router::new()
         .route("/refresh", post(auth::refresh))
         .route("/logout", post(auth::logout))
         .route("/logout-all", post(auth::logout_all))
-        // Steam OpenID sign-in shares the same per-IP limiter — the
-        // callback reaches the account store just like login does.
+        // Steam OpenID sign-in is limited like refresh: the callback is
+        // signed by Steam, so it is no password-guessing surface.
         .route("/steam/login", get(steam_auth::steam_login))
         .route("/steam/callback", get(steam_auth::steam_callback))
 }
 
-/// Auth routes.
-pub fn routes() -> Router<AppState> {
-    let burst = std::env::var("PORTAL_AUTH_RATE_BURST")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_BURST);
-    let per_second = std::env::var("PORTAL_AUTH_RATE_PER_SECOND")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_PER_SECOND)
-        // per_second = 0 would deadlock the bucket; clamp up to 1.
-        .max(1);
-
-    // The two extractors are distinct types, so the governor layer has to be
-    // built (and applied) inside each arm rather than swapped in as a value.
+/// Auth routes. `login_limit` replaces the credential bucket's
+/// environment-configured limit (tests); `None` reads the environment.
+pub fn routes(login_limit: Option<RateLimit>) -> Router<AppState> {
     if trust_forwarded_for() {
         tracing::warn!(
             "PORTAL_TRUST_FORWARDED_FOR is set — auth rate limiting keys on X-Forwarded-For/X-Real-IP. \
              Only safe when a trusted proxy that overwrites those headers is the sole path to this listener."
         );
-        let config = GovernorConfigBuilder::default()
-            .per_second(per_second)
-            .burst_size(burst)
-            .key_extractor(SmartIpKeyExtractor)
-            .finish()
-            .expect("valid governor config: burst>=1, per_second>=1");
-        auth_routes().layer(GovernorLayer {
-            config: Arc::new(config),
-        })
-    } else {
-        let config = GovernorConfigBuilder::default()
-            .per_second(per_second)
-            .burst_size(burst)
-            .key_extractor(PeerIpKeyExtractor)
-            .finish()
-            .expect("valid governor config: burst>=1, per_second>=1");
-        auth_routes().layer(GovernorLayer {
-            config: Arc::new(config),
-        })
     }
+    let credentials = limit_per_ip(
+        credential_routes(),
+        login_limit.unwrap_or_else(login_limit_from_env),
+    );
+    let sessions = limit_per_ip(
+        session_routes(),
+        RateLimit::from_env(
+            "PORTAL_AUTH_RATE_BURST",
+            "PORTAL_AUTH_RATE_PER_SECOND",
+            DEFAULT_LIMIT,
+        ),
+    );
+    credentials.merge(sessions)
 }

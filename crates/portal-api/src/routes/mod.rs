@@ -14,6 +14,7 @@ pub mod matches;
 pub mod notifications;
 pub mod players;
 pub mod pugs;
+pub mod rate_limit;
 pub mod tournaments;
 pub mod users;
 pub mod veto_delegates;
@@ -22,11 +23,12 @@ pub mod websocket;
 use crate::state::AppState;
 use axum::Router;
 
-/// Create all API routes.
-pub fn api_routes() -> Router<AppState> {
+/// Create all API routes. `state` supplies build-time settings only (the
+/// router is given its state later).
+pub fn api_routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .nest("/admin", admin::routes())
-        .nest("/auth", auth::routes())
+        .nest("/auth", auth::routes(state.auth_login_limit_override))
         .nest("/admin/game-servers", game_servers::admin_routes())
         .nest("/gameserver", game_servers::agent_routes())
         .nest("/matches", game_servers::match_server_routes())

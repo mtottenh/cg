@@ -41,6 +41,7 @@ mod roles;
 mod roster_release;
 mod round_robin_integrity;
 mod saga_lifecycle;
+mod series_events;
 mod server_console;
 mod server_password;
 mod standings_idempotency;

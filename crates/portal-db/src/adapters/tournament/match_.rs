@@ -686,6 +686,34 @@ impl TournamentMatchRepository for PgTournamentMatchRepository {
         Ok(match_)
     }
 
+    async fn set_series_progress(
+        &self,
+        id: TournamentMatchId,
+        participant1_maps: i32,
+        participant2_maps: i32,
+    ) -> Result<bool, DomainError> {
+        let result = sqlx::query(
+            r"
+            UPDATE tournament_matches SET
+                participant1_score = $2,
+                participant2_score = $3,
+                updated_at = NOW()
+            WHERE id = $1
+              AND winner_registration_id IS NULL
+              AND status IN ('pick_ban', 'in_progress')
+              AND (participant1_score IS DISTINCT FROM $2
+                   OR participant2_score IS DISTINCT FROM $3)
+            ",
+        )
+        .bind(id.as_uuid())
+        .bind(participant1_maps)
+        .bind(participant2_maps)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn clear_result(&self, id: TournamentMatchId) -> Result<TournamentMatch, DomainError> {
         let now = Utc::now();
 

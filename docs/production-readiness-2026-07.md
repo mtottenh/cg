@@ -275,6 +275,8 @@ Every environment variable read anywhere in either repo (55 total). `prod_requir
 | `PORTAL_ARGON2_T_COST` | api/crates/portal-domain/src/auth.rs:42 | 2 | no | — |
 | `PORTAL_AUTH_RATE_BURST` | api/crates/portal-api/src/routes/auth.rs:45 | 20 | no | — |
 | `PORTAL_AUTH_RATE_PER_SECOND` | api/crates/portal-api/src/routes/auth.rs:49 | 5 | no | — |
+| `PORTAL_AUTH_LOGIN_RATE_BURST` | api/crates/portal-api/src/routes/auth.rs | 20 | no | /login + /register bucket |
+| `PORTAL_AUTH_LOGIN_RATE_PER_SECOND` | api/crates/portal-api/src/routes/auth.rs | 1 | no | /login + /register bucket |
 | `PORTAL_CHECKIN_GRACE_MINUTES` | api/crates/portal-api/src/background/mod.rs:82 | 20 | no | — |
 | `PORTAL_CHECKIN_LEAD_MINUTES` | api/crates/portal-api/src/background/mod.rs:79 | 15 | no | — |
 | `PORTAL_EVIDENCE_STALE_HOURS` | api/crates/portal-api/src/background/mod.rs:85 | 24 | no | — |

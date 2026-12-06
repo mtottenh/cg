@@ -5,15 +5,11 @@
 //! token-bucket the auth routes use (brute-force protection on top of the
 //! ~49-bit code entropy).
 
-use std::sync::Arc;
-
-use axum::Router;
-use axum::routing::{get, post, put};
-use tower_governor::GovernorLayer;
-use tower_governor::governor::GovernorConfigBuilder;
-
+use super::rate_limit::{RateLimit, limit_per_ip};
 use crate::handlers::pugs;
 use crate::state::AppState;
+use axum::Router;
+use axum::routing::{get, post, put};
 
 /// Build PUG routes (nested under `/v1/pugs`).
 pub fn routes() -> Router<AppState> {
@@ -21,18 +17,16 @@ pub fn routes() -> Router<AppState> {
         .route("/code/{code}", get(pugs::preview_by_code))
         .route("/code/{code}/join", post(pugs::join_by_code));
 
-    // Same defaults as the auth limiter; generous for humans, hostile to
-    // code scanners.
-    let code_routes = match GovernorConfigBuilder::default()
-        .per_second(5)
-        .burst_size(20)
-        .finish()
-    {
-        Some(config) => code_routes.layer(GovernorLayer {
-            config: Arc::new(config),
-        }),
-        None => code_routes,
-    };
+    // Same defaults as the auth limiter (20 burst, 5 req/s); generous for
+    // humans, hostile to code scanners. Keyed like the auth limiter (peer
+    // IP, or forwarded headers behind the trusted proxy).
+    let code_routes = limit_per_ip(
+        code_routes,
+        RateLimit {
+            burst: 20,
+            per_second: 5.0,
+        },
+    );
 
     Router::new()
         .route("/", post(pugs::create_pug))

@@ -108,7 +108,7 @@ pub(crate) async fn seed_allocated_reservation(
 /// Drive the match to `pick_ban` (the state veto completion would leave it
 /// in): an admin schedule, then an admin transition. The time is far enough
 /// out that nothing opens a check-in window in between.
-async fn match_to_pick_ban(app: &TestApp, tournament_id: &str, match_id: &str) {
+pub(crate) async fn match_to_pick_ban(app: &TestApp, tournament_id: &str, match_id: &str) {
     let scheduled_at = chrono::Utc::now() + chrono::Duration::days(7);
     let response = app
         .post_json(
@@ -131,7 +131,7 @@ fn event_headers(token: &str) -> (&'static str, String) {
     ("authorization", format!("Bearer {token}"))
 }
 
-async fn post_event(
+pub(crate) async fn post_event(
     app: &TestApp,
     token: &str,
     payload: &serde_json::Value,

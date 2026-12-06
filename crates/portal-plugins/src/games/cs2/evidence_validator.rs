@@ -365,6 +365,8 @@ mod tests {
             match_id: "test-match-123".to_string(),
             teams,
             final_score,
+            rounds_played_source: None,
+            rounds_played_fallback_rounds: None,
             player_summaries: HashMap::new(),
             rounds: vec![RoundData {
                 round_number: 1,

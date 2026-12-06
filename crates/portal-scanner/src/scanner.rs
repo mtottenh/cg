@@ -190,6 +190,21 @@ async fn fetch_and_submit_stats(
 
     match demo_client.get_demo_stats(stats_name).await {
         Ok(stats) => {
+            // demo-stats could not tick-sample (some) rounds and credited
+            // every player with them: rounds_played / ADR may be inflated.
+            if let Some(source) = stats
+                .rounds_played_source
+                .as_deref()
+                .filter(|s| *s != "sampled")
+            {
+                warn!(
+                    demo_id,
+                    file_name,
+                    rounds_played_source = source,
+                    fallback_rounds = ?stats.rounds_played_fallback_rounds,
+                    "Demo stats credit some rounds to every player (team sampling fell back)"
+                );
+            }
             let request = stats_converter::convert_stats(&stats);
             api_client.submit_stats(demo_id, &request).await?;
             info!(demo_id, file_name, map = %stats.map, "Stats submitted");

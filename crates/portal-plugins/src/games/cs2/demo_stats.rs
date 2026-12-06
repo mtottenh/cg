@@ -36,6 +36,16 @@ pub struct Cs2DemoStats {
     /// Final scores keyed by team name (e.g., "team_Maxymimi" -> 13).
     pub final_score: HashMap<String, i32>,
 
+    /// How per-player `rounds_played` was derived (demo-stats schema 4+):
+    /// `"sampled"`, `"partial_fallback"` or `"fallback_map_total"`. Kept so
+    /// the stored `stats_json` records it; `None` for older JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds_played_source: Option<String>,
+
+    /// Rounds that fell back to crediting every player (schema 4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds_played_fallback_rounds: Option<i32>,
+
     /// Aggregated player stats keyed by Steam ID (may be absent in some versions).
     #[serde(default)]
     pub player_summaries: HashMap<String, PlayerSummary>,
@@ -474,6 +484,8 @@ mod tests {
             match_id: "test-match-123".to_string(),
             teams,
             final_score,
+            rounds_played_source: None,
+            rounds_played_fallback_rounds: None,
             player_summaries: HashMap::new(), // Test aggregation from rounds
             rounds: vec![RoundData {
                 round_number: 1,
@@ -544,6 +556,21 @@ mod tests {
         assert_eq!(dt.year(), 2024);
         assert_eq!(dt.month(), 9);
         assert_eq!(dt.day(), 14);
+    }
+
+    #[test]
+    fn rounds_played_marker_survives_reserialization() {
+        // The scanner re-serializes the typed struct as `raw_stats`; the v4
+        // source marker must survive into the stored stats_json.
+        let mut value = serde_json::to_value(create_test_stats()).unwrap();
+        assert!(value.get("rounds_played_source").is_none(), "absent for v3");
+        value["schema_version"] = 4.into();
+        value["rounds_played_source"] = "partial_fallback".into();
+        value["rounds_played_fallback_rounds"] = 2.into();
+        let stats: Cs2DemoStats = serde_json::from_value(value).unwrap();
+        let again = serde_json::to_value(&stats).unwrap();
+        assert_eq!(again["rounds_played_source"], "partial_fallback");
+        assert_eq!(again["rounds_played_fallback_rounds"], 2);
     }
 
     #[test]

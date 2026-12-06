@@ -49,11 +49,13 @@ on the portal host, which mints a 5-minute admin token from
    the deb, bump `demo_stats` in `deploy/versions.yml`, then run
    `just deploy-demo-stats-release v0.3.0`.
 
-If demo-stats goes first, nothing breaks. An older scanner just drops
-`rounds_played` on the way to `demo_players`: the ADR is still right
-because the summary's `adr` is already per-player, and 0-round players
-are missing from the JSON anyway. Deploy the API first all the same, so
-that `demo_players.rounds_played` is populated from the first re-parse.
+**This order is required.** The scanner deserializes the stats JSON into
+its own typed struct and re-serializes it as the `raw_stats` it submits.
+An older scanner therefore **drops** `rounds_played` (and
+`rounds_played_source`) from what the portal stores and extracts facts
+from. The `rounds_played` facts would fall back to the map total, which
+is the bug this runbook fixes. Do not re-parse anything until the new
+scanner is running.
 
 After the deploy, check the version:
 
@@ -66,7 +68,98 @@ dpkg-query -W portal-demo-stats          # 0.3.0
 New demos are correct from this point. The rest of this runbook fixes
 the demos already parsed.
 
-## 1. Canary: the de_anubis demo
+## 1. Before any requeue: auto-link off, queue clear
+
+### 1a. Turn demo auto-linking off for the duration
+
+Each resubmission runs the auto-link pass (`try_auto_link`) unless the
+`demo_auto_link_enabled` system setting is off. That pass has no guard
+for demos that are already linked. For a demo that is linked per map
+(`game_number` 1, 2, …) it can:
+
+- write a second, match-level set of `source='demo'` lineup rows with
+  `game_number IS NULL`, built from that one map's players;
+- create new `auto_matched` links to whichever match it scores best,
+  including a different match than the demo is really linked to.
+
+A bulk requeue would do this to every demo, so turn the setting off
+first and restore it afterwards. Manual links and the
+lineup-on-resubmit rebuild do not depend on it.
+
+Record the current value, then turn it off. Either use the admin API
+(the same toggle as admin → Demos → auto-link):
+
+```bash
+sudo python3 - <<'PY'
+import importlib.util, json, ssl, urllib.request
+spec = importlib.util.spec_from_file_location("pac", "/usr/local/sbin/portal-admin-call.py")
+pac = importlib.util.module_from_spec(spec); spec.loader.exec_module(pac)
+tok = pac.mint_token(pac.read_jwt_secret(pac.DEFAULT_ENV_FILE),
+                     pac.DEFAULT_USER_ID, pac.DEFAULT_PLAYER_ID, pac.DEFAULT_USERNAME)
+print("before:", pac.call(pac.DEFAULT_BASE_URL, "/v1/admin/demos/auto-link", tok, None))
+# call() only does GET/POST; the setting is a PUT.
+req = urllib.request.Request(f"{pac.DEFAULT_BASE_URL}/v1/admin/demos/auto-link", method="PUT",
+        data=json.dumps({"enabled": False}).encode(),
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=30) as r:
+    print("after:", r.status, r.read().decode())
+PY
+```
+
+Or use SQL. The API reads the setting from the database on every
+ingestion, so it takes effect at once:
+
+```sql
+SELECT value FROM system_settings WHERE key = 'demo_auto_link_enabled';   -- note it
+UPDATE system_settings SET value = 'false'::jsonb, updated_at = now()
+ WHERE key = 'demo_auto_link_enabled';
+```
+
+Restore the recorded value in step 4, after every requeued demo is back
+to `ready`.
+
+### 1b. Check the scanner's queue is not blocked
+
+The scanner reads at most **50** demos per poll: `status IN ('pending',
+'failed')`, plus `ready` demos with no players, oldest `discovered_at`
+first. Requeued demos are old, so they sort ahead of new uploads. But
+any already-stuck demos older than them sort ahead of them. If 50 or more
+stuck demos are older than the ones you requeue, those never get picked
+up.
+
+```sql
+SELECT d.status, count(*), min(d.discovered_at), max(d.discovered_at)
+FROM demos d
+WHERE d.status IN ('pending', 'failed')
+   OR (d.status = 'ready' AND NOT EXISTS (SELECT 1 FROM demo_players dp WHERE dp.demo_id = d.id))
+GROUP BY d.status;
+```
+
+- **Fewer than 50:** fine. Each poll still has room for the requeued
+  demos.
+- **50 or more:** find out why they are stuck first. Usually demo-stats
+  never produced stats for them. Check `/health` `failed` and
+  `parse-attempts.json`, and look for "Demo still has no stats" in the
+  scanner log. Fix them, or park them out of the queue for the duration.
+  Record their IDs and current status, then
+  `UPDATE demos SET status = 'archived' WHERE id IN (…)`, since
+  `archived` is not selected. Put them back to the recorded status
+  afterwards. Do not start the bulk requeue while the queue is blocked.
+
+### Expected log noise
+
+While demo-stats re-parses, the scanner logs "Demo stats not yet
+available (not parsed)" at info for every requeued demo that has no
+stats file yet. It also logs "Demo still has no stats; check demo-stats
+parsed it under this name" at **warn** for any demo whose
+`discovered_at` is more than 60 minutes old, which is every re-parsed
+demo. The warn bumps `portal_scanner_stale_pending_demos_total`, so the
+stale-pending alert may fire. This is expected until the demo's new
+stats file exists. A warn that keeps repeating for a demo whose new
+stats file **does** exist is not expected: check the file name it
+quotes.
+
+## 2. Canary: the de_anubis demo
 
 Do one demo end to end before the bulk run. On the portal host:
 
@@ -89,19 +182,20 @@ sudo mv $D/stats/$NAME.dem.stats.json $D/stats.pre-0.3.0/
 sudo journalctl -fu portal-demo-stats     # wait for "parsing …" then "wrote …" (≤ 1 scan interval + parse)
 ```
 
-Check the new JSON. Expect schema 4, Jiffz absent, and every player
-with a `rounds_played`:
+Check the new JSON. Expect schema 4, `rounds_played_source: "sampled"`,
+Jiffz absent, and every player with a `rounds_played`:
 
 ```bash
-sudo jq '{schema_version, rounds: (.rounds|length),
+sudo jq '{schema_version, rounds_played_source, rounds_played_fallback_rounds, rounds: (.rounds|length),
           players: [.player_summaries[] | {player_name, rounds_played, damage_dealt, adr}]}' \
   $D/stats/$NAME.dem.stats.json
 ```
 
-Requeue the demo in the portal. Requeue only after the old stats file has
-been moved: a requeued demo whose old stats file is still served gets the
-old numbers again. While demo-stats has no file for the demo, the scanner
-logs "not yet parsed" and leaves the demo pending, which is harmless.
+Requeue the demo in the portal, with auto-link already off (step 1a).
+Requeue only after the old stats file has been moved: a requeued demo
+whose old stats file is still served gets the old numbers again. While
+demo-stats has no file for the demo, the scanner leaves the demo pending
+and logs about it (see "Expected log noise" above).
 
 ```bash
 DEMO_ID=$(sudo -u portal psql -d portal_prod -Atc \
@@ -129,7 +223,8 @@ The scanner polls pending demos every `SCANNER_PROCESSING_INTERVAL_SECS`
 - deletes and re-inserts `demo_players` (with `rounds_played` and the
   per-player `adr`) and re-resolves player identities;
 - rebuilds the demo-derived lineup of every match the demo is linked to;
-- runs the auto-link pass, if it is enabled;
+- runs the auto-link pass, but only if it is enabled; it must be off
+  here (step 1a);
 - replaces the demo's `demo_player_stats` facts, including per-player
   `rounds_played`.
 
@@ -158,9 +253,14 @@ ORDER BY mlp.game_number NULLS FIRST, ml.registration_id, p.display_name;
 On the site, Jiffz's ADR for match 3 should now be **59.0** (player stats
 leaderboard, or the tournament's stats leaderboard).
 
-## 2. Bulk re-parse
+The portal keeps the source marker in the stored stats JSON:
+`SELECT stats_json->>'rounds_played_source' FROM demos WHERE id = '<DEMO_ID>'`
+should return `sampled`. The scanner logs a warn whenever it submits a
+demo whose source is anything else.
 
-### 2a. Inventory
+## 3. Bulk re-parse
+
+### 3a. Inventory
 
 List the CS2 demos that need re-parsing. That is every demo that has
 stats: a joiner or leaver inflates ADR in any demo, not only the
@@ -193,7 +293,7 @@ cut -f2 /tmp/reparse-demos.tsv | while read -r f; do
 done
 ```
 
-### 2b. Move the old stats aside
+### 3b. Move the old stats aside
 
 ```bash
 sudo install -d -o portal -g portal $D/stats.pre-0.3.0
@@ -220,10 +320,12 @@ sudo journalctl -u portal-demo-stats --since "1 hour ago" | grep -E "wrote|faile
   old crediting of every player with every round. Note the file. Its
   numbers are no worse than before.
 
-### 2c. Requeue in the portal
+### 3c. Requeue in the portal
 
-Requeue only demos whose new stats file now exists. Run the same Python
-snippet as step 1 with every ID on the command line. The token lasts 5
+Check again that auto-link is off (step 1a) and the queue is not
+blocked (step 1b). Requeue only demos whose new stats file now exists.
+Run the same Python snippet as the canary (step 2) with every ID on the
+command line. The token lasts 5
 minutes, so for hundreds of demos run it in chunks of about 100:
 
 ```bash
@@ -233,7 +335,7 @@ cut -f1,2 /tmp/reparse-demos.tsv | while IFS=$'\t' read -r id f; do
 done > /tmp/reparse-ready.txt
 split -l 100 /tmp/reparse-ready.txt /tmp/reparse-chunk.
 for c in /tmp/reparse-chunk.*; do sudo python3 - $(cat "$c") <<'PY'
-# (same body as the step-1 snippet)
+# (same body as the step-2 requeue snippet)
 PY
 done
 ```
@@ -247,7 +349,7 @@ SELECT d.status, count(*) FROM demos d JOIN games g ON g.id = d.game_id
 WHERE g.plugin_id = 'cs2' GROUP BY d.status;   -- pending should drain back to ~0
 ```
 
-### 2d. Rebuild lineups (belt and braces)
+### 3d. Rebuild lineups (belt and braces)
 
 Resubmission already rebuilds lineups for linked demos. Run the admin
 rebuild per match anyway, to cover the case below. If one side of a map
@@ -268,7 +370,7 @@ pac.call(pac.DEFAULT_BASE_URL,
 This is the same rebuild as the "Rebuild lineups" button on the admin
 match diagnostics page.
 
-## 3. Verify
+## 4. Verify
 
 ```sql
 -- nothing left on the old schema (NULL rounds) among re-parsed demos
@@ -288,13 +390,66 @@ WHERE mlp.source = 'demo' AND dp.rounds_played = 0;
 SELECT d.file_name, dp.player_name, dp.rounds_played, d.metadata->>'total_rounds'
 FROM demo_players dp JOIN demos d ON d.id = dp.demo_id
 WHERE dp.rounds_played > (d.metadata->>'total_rounds')::int;
+
+-- demos whose rounds were not (fully) tick-sampled
+SELECT file_name, stats_json->>'rounds_played_source', stats_json->>'rounds_played_fallback_rounds'
+FROM demos WHERE stats_json->>'schema_version' = '4'
+  AND stats_json->>'rounds_played_source' IS DISTINCT FROM 'sampled';
 ```
 
 The first query should return 0, except for demos you deliberately
-skipped. The other two should return no rows. Recheck Jiffz (59.0) and
-Louj. on the site.
+skipped. The second and third should return no rows. Treat anything from
+the last one as a demo whose numbers are no better than before, and
+investigate it. Recheck Jiffz (59.0) and Louj. on the site.
 
-## 4. What this does not fix
+### Stray match-level lineup rows and auto-links
+
+Auto-link was off, so the re-parse should not have created any of these.
+Earlier ingestions with auto-link on can still have left them: a
+`source='demo'` row with `game_number IS NULL`, on a match whose demos
+are all linked per map. Such a row merges one map's players into a
+match-level lineup, which can include a warmup-only player from before
+this fix.
+
+```sql
+-- matches whose every link is per-map, but which have match-level demo rows
+SELECT ml.match_id, count(*) AS null_rows
+FROM match_lineup_players mlp JOIN match_lineups ml ON ml.id = mlp.lineup_id
+WHERE mlp.source = 'demo' AND mlp.game_number IS NULL
+  AND EXISTS (SELECT 1 FROM demo_match_links l WHERE l.match_id = ml.match_id)
+  AND NOT EXISTS (SELECT 1 FROM demo_match_links l
+                  WHERE l.match_id = ml.match_id AND l.game_number IS NULL)
+GROUP BY ml.match_id;
+
+-- cleanup (review the SELECT first; the per-map rows stay)
+BEGIN;
+DELETE FROM match_lineup_players mlp USING match_lineups ml
+WHERE ml.id = mlp.lineup_id AND mlp.source = 'demo' AND mlp.game_number IS NULL
+  AND EXISTS (SELECT 1 FROM demo_match_links l WHERE l.match_id = ml.match_id)
+  AND NOT EXISTS (SELECT 1 FROM demo_match_links l
+                  WHERE l.match_id = ml.match_id AND l.game_number IS NULL);
+-- check the row count matches the SELECT, then
+COMMIT;
+
+-- auto-links created during the re-parse window (expect none with auto-link off)
+SELECT l.demo_id, l.match_id, l.game_number, l.confidence_score, l.linked_at
+FROM demo_match_links l
+WHERE l.link_type = 'auto_matched' AND l.linked_at >= '<re-parse start time>';
+```
+
+After the cleanup, run step 3d's lineup rebuild for the affected
+matches.
+
+### Restore auto-link
+
+Once no requeued demo is still `pending`, set `demo_auto_link_enabled`
+back to the value recorded in step 1a. Use the same PUT with
+`{"enabled": true}`, or
+`UPDATE system_settings SET value = 'true'::jsonb, updated_at = now() WHERE key = 'demo_auto_link_enabled';`.
+If you parked stuck demos as `archived` in step 1b, restore their
+recorded status too.
+
+## 5. What this does not fix
 
 - **Legacy cumulative profile stats** (`player_game_profiles.game_specific_stats`:
   profile-page K/D, ADR and rounds) are added up once, when a match
@@ -305,14 +460,14 @@ Louj. on the site.
 - **Finalized awards** keep the standings they were finalized with.
   Re-finalize them if an award depended on ADR or rounds.
 
-## 5. Roll back
+## 6. Roll back
 
 ```bash
 just deploy-demo-stats-release v0.2.2
 sudo bash -c 'mv /var/lib/portal-demo-stats/stats.pre-0.3.0/*.dem.stats.json /var/lib/portal-demo-stats/stats/'
 ```
 
-Then requeue the same demo IDs (step 2c) so the portal re-ingests the old
+Then requeue the same demo IDs, with auto-link off (steps 1a and 3c), so the portal re-ingests the old
 numbers. The API change is backward compatible: schema-3 JSON leaves
 `rounds_played` NULL and the old behaviour applies. Only roll the API
 back as well if the migration itself is the problem. The new column is

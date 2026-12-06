@@ -286,6 +286,26 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(done.rows_affected())
     }
 
+    async fn claim_channel_post(
+        &self,
+        tournament_id: TournamentId,
+        dedupe_key: &str,
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
+            r"
+            INSERT INTO notification_channel_posts (tournament_id, dedupe_key)
+            VALUES ($1, $2)
+            ON CONFLICT DO NOTHING
+            ",
+        )
+        .bind(tournament_id.as_uuid())
+        .bind(dedupe_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| db(&e))?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn delete_expired(
         &self,
         read_before: DateTime<Utc>,
@@ -302,6 +322,11 @@ impl NotificationRepository for PgNotificationRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| db(&e))?;
+        sqlx::query("DELETE FROM notification_channel_posts WHERE created_at < $1")
+            .bind(any_before)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| db(&e))?;
         Ok(done.rows_affected())
     }
 

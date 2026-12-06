@@ -61,8 +61,16 @@ pub trait NotificationRepository: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<u64, DomainError>;
 
+    /// Record that `dedupe_key` is being posted to the tournament's channel.
+    /// False when it already was: the channel hears of an event once.
+    async fn claim_channel_post(
+        &self,
+        tournament_id: TournamentId,
+        dedupe_key: &str,
+    ) -> Result<bool, DomainError>;
+
     /// Delete read notifications older than `read_before`, and any older than
-    /// `any_before`.
+    /// `any_before`, along with channel-post records older than `any_before`.
     async fn delete_expired(
         &self,
         read_before: DateTime<Utc>,

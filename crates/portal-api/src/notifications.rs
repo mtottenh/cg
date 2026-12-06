@@ -3,7 +3,8 @@
 //!
 //! [`Notifier::emit`] is called after whatever triggered the event has been
 //! written. It never fails and never waits on Discord: the in-app rows are
-//! written inline (a single insert), the Discord post runs in its own task.
+//! written inline (a single insert), the Discord posts are queued for one
+//! background task, which sends them in the order they happened.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +36,9 @@ pub struct Notifier {
     /// clones, so setting it on a test's copy of the state reaches the
     /// router's.
     webhook_base: Arc<std::sync::RwLock<Option<String>>>,
+    /// Posts waiting for the delivery task. One task, so a map result never
+    /// overtakes the "match live" before it.
+    queue: tokio::sync::mpsc::UnboundedSender<DiscordPost>,
 }
 
 impl Notifier {
@@ -49,7 +53,8 @@ impl Notifier {
                 .filter(|v| !v.is_empty())
                 .map(Arc::from)
         };
-        Self {
+        let (queue, mut posts) = tokio::sync::mpsc::unbounded_channel::<DiscordPost>();
+        let this = Self {
             service: NotificationService::new(repo),
             http: reqwest::Client::builder()
                 .timeout(DISCORD_TIMEOUT)
@@ -57,6 +62,24 @@ impl Notifier {
                 .unwrap_or_default(),
             public_url: non_empty("PORTAL_PUBLIC_URL"),
             webhook_base: Arc::new(std::sync::RwLock::new(None)),
+            queue,
+        };
+        // The task holds no sender, so it ends when the last `Notifier` does.
+        let delivery = this.delivery();
+        tokio::spawn(async move {
+            while let Some(post) = posts.recv().await {
+                delivery.deliver(post).await;
+            }
+        });
+        this
+    }
+
+    fn delivery(&self) -> Delivery {
+        Delivery {
+            service: self.service.clone(),
+            http: self.http.clone(),
+            public_url: self.public_url.clone(),
+            webhook_base: Arc::clone(&self.webhook_base),
         }
     }
 
@@ -91,28 +114,72 @@ impl Notifier {
     }
 
     fn spawn_discord(&self, post: DiscordPost) {
-        let this = self.clone();
-        tokio::spawn(async move {
-            let settings = match this.service.settings(post.tournament_id).await {
-                Ok(Some(s)) => s,
-                Ok(None) => return,
-                Err(e) => {
-                    warn!(tournament_id = %post.tournament_id, error = %e,
-                        "could not read notification settings");
-                    return;
-                }
-            };
-            let Some(url) = settings
-                .discord_webhook_url
-                .filter(|_| settings.discord_enabled)
-            else {
+        if self.queue.send(post).is_err() {
+            warn!("Discord delivery task is gone; notification not posted");
+        }
+    }
+
+    /// Post a message to a webhook; see [`Delivery::post_to_discord`].
+    ///
+    /// # Errors
+    ///
+    /// A description of the failure (HTTP status or transport error).
+    pub async fn post_to_discord(&self, url: &str, content: &str) -> Result<(), String> {
+        self.delivery().post_to_discord(url, content).await
+    }
+
+    /// Delete old notifications.
+    pub async fn sweep(&self) {
+        let n = self.service.sweep(Utc::now()).await;
+        if n > 0 {
+            info!(deleted = n, "notification retention sweep");
+        }
+    }
+}
+
+/// What the delivery task needs of the [`Notifier`] (everything but the
+/// queue's sender, which would keep the task alive for ever).
+#[derive(Clone)]
+struct Delivery {
+    service: AppNotificationService,
+    http: reqwest::Client,
+    public_url: Option<Arc<str>>,
+    webhook_base: Arc<std::sync::RwLock<Option<String>>>,
+}
+
+impl Delivery {
+    /// Post to the tournament's channel if it has one, Discord is on, and
+    /// the channel has not heard of this event.
+    async fn deliver(&self, post: DiscordPost) {
+        let settings = match self.service.settings(post.tournament_id).await {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
+            Err(e) => {
+                warn!(tournament_id = %post.tournament_id, error = %e,
+                    "could not read notification settings");
                 return;
-            };
-            let content = this.discord_text(&post);
-            if let Err(detail) = this.post_to_discord(&url, &content).await {
-                warn!(tournament_id = %post.tournament_id, %detail, "Discord notification not delivered");
             }
-        });
+        };
+        let Some(url) = settings.discord_webhook_url else {
+            return;
+        };
+        if !settings.discord_enabled {
+            // A saved webhook with posting off is the usual reason "the
+            // test message worked but nothing else arrives".
+            info!(tournament_id = %post.tournament_id, title = %post.title,
+                "Discord webhook is configured but posting is off; not posted");
+            return;
+        }
+        if !self.service.claim_channel_post(&post).await {
+            return;
+        }
+        let content = self.discord_text(&post);
+        match self.post_to_discord(&url, &content).await {
+            Ok(()) => info!(tournament_id = %post.tournament_id, title = %post.title,
+                "Discord notification posted"),
+            Err(detail) => warn!(tournament_id = %post.tournament_id, title = %post.title,
+                %detail, "Discord notification not delivered"),
+        }
     }
 
     /// One line: `**Tournament** — Title: body <link>`.
@@ -135,7 +202,7 @@ impl Notifier {
     /// # Errors
     ///
     /// A description of the failure (HTTP status or transport error).
-    pub async fn post_to_discord(&self, url: &str, content: &str) -> Result<(), String> {
+    async fn post_to_discord(&self, url: &str, content: &str) -> Result<(), String> {
         let url = self.rewrite(url);
         let body = serde_json::json!({
             "content": content,
@@ -197,13 +264,5 @@ impl Notifier {
             }
         }
         url.to_string()
-    }
-
-    /// Delete old notifications.
-    pub async fn sweep(&self) {
-        let n = self.service.sweep(Utc::now()).await;
-        if n > 0 {
-            info!(deleted = n, "notification retention sweep");
-        }
     }
 }

@@ -644,3 +644,124 @@ async fn discord_delivery_posts_events_and_reports_failures() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(seen.lock().unwrap().len(), before);
 }
+
+/// The channel follows a match as the game server plays it: live, each map,
+/// and the end of the series, in that order and each once. Nothing is
+/// posted while posting is off, even though the webhook is saved (and the
+/// test button works).
+#[tokio::test]
+async fn discord_follows_a_match_played_on_the_game_server() {
+    let (app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (stub, seen) = discord_stub().await;
+    state.notifier.redirect_discord_for_tests(&stub);
+    let (tid, mid, _r1, _r2, opponent_token) =
+        create_tournament_with_matches_and_opponent(&app, "notif-live").await;
+    let game_id = get_game_id_str(&app).await;
+    seed_available_server(&state, &game_id, "Live box").await;
+    app.post_json(
+        &format!("/v1/admin/tournaments/{tid}/matches/{mid}/schedule"),
+        &json!({ "scheduled_at": (Utc::now() + Duration::days(7)).to_rfc3339() }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    app.post_json(
+        &format!("/v1/admin/tournaments/{tid}/matches/{mid}/transition"),
+        &json!({ "to_status": "pick_ban", "override_reason": "test setup" }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    let (reservation, token) = seed_allocated_reservation(&state, &mid, &tid, &game_id).await;
+    let matchzy_id = reservation.matchzy_id;
+    let event = |body: Value| {
+        let app = &app;
+        let token = &token;
+        async move {
+            app.post_json_with_header(
+                "/v1/gameserver/events",
+                &body,
+                "authorization",
+                &format!("Bearer {token}"),
+            )
+            .await
+            .assert_status(StatusCode::OK);
+        }
+    };
+    let titles = |seen: &Arc<Mutex<Vec<(String, Value)>>>| -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "3/live-token")
+            .map(|(_, body)| body["content"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Webhook saved, posting off: the channel stays quiet.
+    let url = format!("/v1/admin/tournaments/{tid}/notification-settings");
+    app.put_json(
+        &url,
+        &json!({
+            "discord_enabled": false,
+            "discord_webhook_url": "https://discord.com/api/webhooks/3/live-token"
+        }),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    event(json!({ "event": "series_start", "matchid": matchzy_id })).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(titles(&seen).is_empty(), "{:?}", titles(&seen));
+
+    // Posting on: the match is followed from here.
+    app.put_json(&url, &json!({ "discord_enabled": true }))
+        .await
+        .assert_status(StatusCode::OK);
+    event(json!({ "event": "going_live", "matchid": matchzy_id, "map_number": 0 })).await;
+    // MatchZy repeats going_live after a restore; the channel hears it once.
+    event(json!({ "event": "going_live", "matchid": matchzy_id, "map_number": 0 })).await;
+    for (map_number, rounds) in [(0, 7), (1, 11)] {
+        if map_number > 0 {
+            event(
+                json!({ "event": "going_live", "matchid": matchzy_id, "map_number": map_number }),
+            )
+            .await;
+        }
+        event(json!({
+            "event": "map_result", "matchid": matchzy_id, "map_number": map_number,
+            "winner": { "side": "2", "team": "team1" },
+            "team1": { "name": "One", "series_score": map_number + 1, "score": 13 },
+            "team2": { "name": "Two", "series_score": 0, "score": rounds },
+        }))
+        .await;
+    }
+    event(json!({
+        "event": "series_end", "matchid": matchzy_id,
+        "winner": { "side": "2", "team": "team1" },
+        "team1_series_score": 2, "team2_series_score": 0,
+        "time_until_restore": 10,
+    }))
+    .await;
+
+    let posts = wait_for(5, || {
+        let got = titles(&seen);
+        async move { (got.len() >= 5).then_some(got) }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(titles(&seen).len(), 5, "{:?}", titles(&seen));
+    let expected = [
+        ("Match live: ", " is live"),
+        ("Map result: Map 1", "won 13-7"),
+        ("Map 2 live: Map 2 of ", " is live"),
+        ("Map result: Map 2", "won 13-11"),
+        ("Match finished: ", "won 2-0"),
+    ];
+    for (post, (title, detail)) in posts.iter().zip(expected) {
+        assert!(post.contains(title) && post.contains(detail), "{posts:?}");
+    }
+
+    // Play-by-play is for the channel, not the players' in-app lists.
+    let list = mine(&app, &opponent_token).await;
+    for kind in ["match_live", "map_result", "match_finished"] {
+        assert_eq!(count_of(&list, kind), 0, "{list}");
+    }
+    assert_eq!(count_of(&list, "result_to_confirm"), 1, "{list}");
+}

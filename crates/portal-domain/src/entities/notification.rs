@@ -28,11 +28,17 @@ pub enum NotificationKind {
     ResultFinal,
     DisputeRuled,
     MatchReset,
+    /// A map of the match went live on the game server. Channel only.
+    MatchLive,
+    /// A map finished. Channel only.
+    MapResult,
+    /// The game server reported the end of the series. Channel only.
+    MatchFinished,
 }
 
 impl NotificationKind {
     /// Every kind, in a stable order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::ProposalReceived,
         Self::ProposalAccepted,
         Self::ProposalRejected,
@@ -48,6 +54,9 @@ impl NotificationKind {
         Self::ResultFinal,
         Self::DisputeRuled,
         Self::MatchReset,
+        Self::MatchLive,
+        Self::MapResult,
+        Self::MatchFinished,
     ];
 
     /// The stored and serialised name.
@@ -69,6 +78,9 @@ impl NotificationKind {
             Self::ResultFinal => "result_final",
             Self::DisputeRuled => "dispute_ruled",
             Self::MatchReset => "match_reset",
+            Self::MatchLive => "match_live",
+            Self::MapResult => "map_result",
+            Self::MatchFinished => "match_finished",
         }
     }
 
@@ -86,6 +98,19 @@ impl NotificationKind {
                 | Self::ServerReady
                 | Self::ServerAssignedFromQueue
                 | Self::ResultFinal
+                | Self::MatchLive
+                | Self::MapResult
+                | Self::MatchFinished
+        )
+    }
+
+    /// Whether the event is only for the tournament's channel: play-by-play
+    /// that the players, who are in the game, need no notification about.
+    #[must_use]
+    pub const fn channel_only(self) -> bool {
+        matches!(
+            self,
+            Self::MatchLive | Self::MapResult | Self::MatchFinished
         )
     }
 }

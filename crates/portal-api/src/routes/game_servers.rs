@@ -80,6 +80,10 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/{server_id}/console/map", post(console::change_map))
         .route("/{server_id}/console/action", post(console::run_action))
         .route(
+            "/{server_id}/password/reapply",
+            post(console::reapply_password),
+        )
+        .route(
             "/{server_id}/updates",
             get(updates::get_updates).post(updates::start_update),
         )

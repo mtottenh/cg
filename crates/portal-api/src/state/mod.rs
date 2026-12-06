@@ -312,6 +312,9 @@ pub struct AppState {
     /// Game-server updates: jobs, per-server update state, and the agent
     /// channel they ride on.
     pub game_server_updates: crate::game_server_updates::UpdateChannel,
+    /// Live `sv_password` verification and re-apply
+    /// (`PORTAL_GAMESERVER_PASSWORD_ENFORCE`).
+    pub password_checker: crate::game_server_password::PasswordChecker,
     /// Every MatchZy demo upload request and its outcome (Pipeline view).
     pub demo_upload_attempt_repo: Arc<PgDemoUploadAttemptRepository>,
     /// Mid-series substitutions (§6.8).
@@ -956,6 +959,12 @@ impl AppState {
             audit: Arc::clone(&admin_server_command_repo),
             push_locks: Arc::default(),
         };
+        let password_checker = crate::game_server_password::PasswordChecker {
+            enforce: crate::game_server_password::enforce_from_env(),
+            reservations: Arc::clone(&server_reservation_repo),
+            audit: Arc::clone(&admin_server_command_repo),
+            agent_manager: Arc::clone(&agent_manager),
+        };
         let match_substitution_repo = Arc::new(PgMatchSubstitutionRepository::new(db_pool.clone()));
         let tournament_match_game_repo =
             Arc::new(PgTournamentMatchGameRepository::new(db_pool.clone()));
@@ -1096,6 +1105,7 @@ impl AppState {
             server_event_repo,
             admin_server_command_repo,
             game_server_updates,
+            password_checker,
             demo_upload_attempt_repo,
             match_substitution_repo,
             tournament_match_game_repo,

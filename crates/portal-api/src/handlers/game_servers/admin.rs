@@ -1,5 +1,6 @@
 //! Admin game-server registry handlers.
 
+use super::console::PasswordCheckResponse;
 use crate::dto::common::DataResponse;
 use crate::error::{ApiError, ApiResult};
 use crate::extractors::{AuthenticatedUser, PermissionChecker};
@@ -11,9 +12,10 @@ use chrono::{DateTime, Utc};
 use portal_core::ids::{GameId, GameServerId, ServerBookingId, TournamentId};
 use portal_core::permissions;
 use portal_core::types::{DemoUploadOutcome, GameServerStatus};
-use portal_domain::entities::{GameServer, LatestServerUpload, ServerBooking};
+use portal_domain::entities::{GameServer, LatestServerUpload, ServerBooking, ServerReservation};
 use portal_domain::repositories::{
-    CreateGameServer, CreateServerBooking, DemoUploadAttemptRepository, UpdateGameServer,
+    CreateGameServer, CreateServerBooking, DemoUploadAttemptRepository,
+    ServerReservationRepository, UpdateGameServer,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -113,6 +115,9 @@ pub struct GameServerResponse {
     pub last_demo_upload_at: Option<DateTime<Utc>>,
     /// That attempt's outcome.
     pub last_demo_upload_outcome: Option<DemoUploadOutcome>,
+    /// Whether the live `sv_password` is the one players were given, for
+    /// the reservation holding the server; null when none does.
+    pub password_check: Option<PasswordCheckResponse>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -122,6 +127,7 @@ impl GameServerResponse {
         s: &GameServer,
         agent_connected: bool,
         last_upload: Option<&LatestServerUpload>,
+        reservation: Option<&ServerReservation>,
     ) -> Self {
         Self {
             id: s.id.to_string(),
@@ -147,6 +153,8 @@ impl GameServerResponse {
             has_demo_token: s.has_demo_token,
             last_demo_upload_at: last_upload.map(|u| u.received_at),
             last_demo_upload_outcome: last_upload.map(|u| u.outcome),
+            password_check: reservation
+                .map(|r| PasswordCheckResponse::from_reservation(r, s.agent_version.as_deref())),
             created_at: s.created_at.to_rfc3339(),
             updated_at: s.updated_at.to_rfc3339(),
         }
@@ -222,6 +230,21 @@ async fn latest_uploads(
         .collect())
 }
 
+/// The live reservation holding each server, by server.
+async fn live_reservations(
+    state: &GameServerState,
+    ids: &[GameServerId],
+) -> Result<HashMap<GameServerId, ServerReservation>, ApiError> {
+    Ok(state
+        .server_reservation_repo
+        .list_live_by_servers(ids)
+        .await
+        .map_err(ApiError::from)?
+        .into_iter()
+        .filter_map(|r| r.server_id.map(|s| (s, r)))
+        .collect())
+}
+
 fn parse_server_id(id: &str) -> Result<GameServerId, ApiError> {
     id.parse()
         .map_err(|_| ApiError::bad_request(format!("invalid game server id: {id}")))
@@ -261,6 +284,7 @@ pub async fn list_game_servers(
     let servers = state.registry.list().await.map_err(ApiError::from)?;
     let ids: Vec<GameServerId> = servers.iter().map(|s| s.id).collect();
     let uploads = latest_uploads(&state, &ids).await?;
+    let reservations = live_reservations(&state, &ids).await?;
     let response = servers
         .iter()
         .map(|s| {
@@ -268,6 +292,7 @@ pub async fn list_game_servers(
                 s,
                 state.agent_manager.is_connected(s.id),
                 uploads.get(&s.id),
+                reservations.get(&s.id),
             )
         })
         .collect();
@@ -323,7 +348,7 @@ pub async fn create_game_server(
     Ok((
         StatusCode::CREATED,
         Json(DataResponse::new(
-            GameServerResponse::from_entity(&server, false, None),
+            GameServerResponse::from_entity(&server, false, None, None),
             request_id,
         )),
     ))
@@ -356,11 +381,13 @@ pub async fn get_game_server(
 
     let server = state.registry.get(id).await.map_err(ApiError::from)?;
     let uploads = latest_uploads(&state, &[id]).await?;
+    let reservations = live_reservations(&state, &[id]).await?;
     Ok(Json(DataResponse::new(
         GameServerResponse::from_entity(
             &server,
             state.agent_manager.is_connected(id),
             uploads.get(&id),
+            reservations.get(&id),
         ),
         request_id,
     )))
@@ -414,12 +441,14 @@ pub async fn update_game_server(
         .await
         .map_err(ApiError::from)?;
     let uploads = latest_uploads(&state, &[id]).await?;
+    let reservations = live_reservations(&state, &[id]).await?;
 
     Ok(Json(DataResponse::new(
         GameServerResponse::from_entity(
             &server,
             state.agent_manager.is_connected(id),
             uploads.get(&id),
+            reservations.get(&id),
         ),
         request_id,
     )))

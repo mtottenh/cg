@@ -206,6 +206,7 @@ async fn handle_socket(state: GameServerState, server: GameServer, socket: WebSo
                         handle_agent_message(
                             &state,
                             server_id,
+                            &server.name,
                             &session,
                             &mut update_state,
                             text.as_str(),
@@ -233,6 +234,7 @@ async fn handle_socket(state: GameServerState, server: GameServer, socket: WebSo
 async fn handle_agent_message(
     state: &GameServerState,
     server_id: GameServerId,
+    server_name: &str,
     session: &AgentSession,
     update_state: &mut ConnectionUpdateState,
     text: &str,
@@ -282,11 +284,11 @@ async fn handle_agent_message(
             };
             // §6.7 rule 3: a loaded match is OURS when a live reservation
             // exists and the reported matchid matches (or is unreported).
-            let ours = match state
+            let live = state
                 .server_reservation_repo
                 .find_live_by_server(server_id)
-                .await
-            {
+                .await;
+            let ours = match &live {
                 Ok(Some(reservation)) => update
                     .reported_matchzy_id
                     .is_none_or(|id| id == reservation.matchzy_id),
@@ -308,6 +310,21 @@ async fn handle_agent_message(
                 .updates
                 .on_heartbeat(server_id, &update_report, update_state)
                 .await;
+            // Agent 0.4.0+: is the live sv_password the one players hold?
+            // (A failed lookup above skips the check for this heartbeat; a
+            // heartbeat naming another MatchZy match is not judged.)
+            if let Ok(reservation) = &live {
+                state
+                    .password_checker
+                    .on_heartbeat(
+                        server_id,
+                        server_name,
+                        reservation.as_ref(),
+                        reported_matchzy_id,
+                        &hb.sv_password_sha256,
+                    )
+                    .await;
+            }
         }
         Ok(AgentMessage::CommandResult(frame)) => session.resolve(frame),
         Ok(AgentMessage::UpdateProgress(frame)) => {

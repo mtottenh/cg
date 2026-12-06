@@ -161,8 +161,11 @@ pub struct AdminServerCommand {
     pub id: AdminServerCommandId,
     pub server_id: GameServerId,
     pub reservation_id: Option<ServerReservationId>,
-    pub admin_user_id: UserId,
-    /// `raw`, `map_change`, or `action:<name>`.
+    /// `None` when the portal sent it on its own (automatic `sv_password`
+    /// re-apply).
+    pub admin_user_id: Option<UserId>,
+    /// `raw`, `map_change`, `action:<name>`, `update_result:<op>` or
+    /// `set_password`.
     pub kind: String,
     /// What was sent, secrets masked.
     pub command: String,
@@ -207,9 +210,37 @@ pub struct ServerReservation {
     pub completed_at: Option<DateTime<Utc>>,
     pub failure_reason: Option<String>,
     pub retry_count: i32,
+    /// Whether the live `sv_password` matches `connect_password` (agent
+    /// 0.4.0+ heartbeats).
+    pub password_check: PasswordCheck,
 
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// The portal's last verdict on a reservation's live `sv_password`.
+///
+/// Only the verdict is kept: neither the live value nor its hash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PasswordCheck {
+    /// When a heartbeat last carried a verdict.
+    pub checked_at: Option<DateTime<Utc>>,
+    /// `None` = never checked, or the agent cannot report it.
+    pub ok: Option<bool>,
+    /// When the current mismatch was first seen.
+    pub mismatch_since: Option<DateTime<Utc>>,
+    /// Consecutive automatic re-applies; reset only once the password has
+    /// held for a few heartbeats in a row.
+    pub fix_attempts: i32,
+    /// When the password was last re-applied (automatically or by an admin).
+    pub last_fix_at: Option<DateTime<Utc>>,
+    /// Matching heartbeats in a row.
+    pub match_streak: i32,
+    /// Mismatching heartbeats in a row (a mismatch becomes the verdict
+    /// only once this reaches the confirmation threshold).
+    pub mismatch_streak: i32,
+    /// Every automatic re-apply on the reservation; never reset.
+    pub fix_total: i32,
 }
 
 impl ServerReservation {

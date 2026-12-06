@@ -2,10 +2,10 @@
 //!
 //! Everything here rides the agent's outbound socket, checks
 //! `admin.servers.manage`, and writes one row to `admin_server_commands`
-//! per command sent. Two entries of the design's action table are not
-//! offered because agent 0.2.0 refuses the verbs they would need at its
-//! end: `set_password` (`sv_password` is portal-owned) and `exec_cfg`
-//! (`exec` is refused as an escape from the check).
+//! per command sent. `exec_cfg` from the design's action table is not
+//! offered: the agent refuses `exec` as an escape from the check. The
+//! password re-apply (§5.6) is its own endpoint rather than an action: it
+//! rides the agent's dedicated `set_password` verb (0.4.0+), never `exec`.
 
 use crate::dto::common::DataResponse;
 use crate::error::{ApiError, ApiResult};
@@ -15,15 +15,21 @@ use crate::state::AppState;
 use crate::websocket::agent_manager::AgentCommand;
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Duration, Utc};
 use portal_core::ids::{GameId, GameServerId, ServerBookingId, UserId};
 use portal_core::permissions;
-use portal_core::types::{GameServerStatus, ReservationKind, ReservationStatus};
+use portal_core::types::{
+    GameServerStatus, PasswordCheckState, ReservationKind, ReservationStatus,
+};
 use portal_domain::entities::{AdminServerCommand, GameServer, ServerBooking, ServerReservation};
 use portal_domain::repositories::{
     AdminServerCommandRepository, CreateAdminServerCommand, CreateServerBooking,
     ServerReservationRepository,
+};
+use portal_domain::services::game_server::{
+    PASSWORD_CHECK_MIN_AGENT, agent_supports_password_check, password_check_state,
+    password_checkable,
 };
 use portal_plugins::MapInfo;
 use portal_plugins::games::cs2::console;
@@ -160,7 +166,66 @@ pub struct ConsoleSnapshotResponse {
     /// Why a requested live fetch fell back to stored data.
     pub live_error: Option<String>,
     pub reservation: Option<ConsoleReservation>,
+    /// Whether the live `sv_password` is the reservation's (§5.6); null
+    /// when no reservation holds the server.
+    pub password_check: Option<PasswordCheckResponse>,
     pub holds: Vec<ConsoleHold>,
+}
+
+/// The portal's verdict on the live `sv_password` of the reservation
+/// holding a server (§5.6). Never carries the password or a hash of it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PasswordCheckResponse {
+    /// The reservation checked.
+    pub reservation_id: String,
+    /// `ok`, `mismatch`, `unknown` (not checked yet, the agent could not
+    /// read it, or the last verdict is over 90 s old) or `unsupported`
+    /// (agent older than 0.4.0).
+    pub state: PasswordCheckState,
+    /// When a heartbeat last carried a verdict.
+    pub checked_at: Option<String>,
+    /// When the current mismatch was first seen.
+    pub mismatch_since: Option<String>,
+    /// Consecutive automatic re-applies (the portal pauses at 5; the run
+    /// resets once the password has matched on 3 heartbeats in a row).
+    pub fix_attempts: i32,
+    /// When the password was last re-applied, automatically or by an admin.
+    pub last_fix_at: Option<String>,
+    /// Automatic re-applies over the reservation's life; at 20 the portal
+    /// stops re-applying for good and leaves any mismatch to an admin.
+    pub fix_total: i32,
+}
+
+impl PasswordCheckResponse {
+    /// The verdict on `r` as of now, judged with the agent's version.
+    #[must_use]
+    pub fn from_reservation(r: &ServerReservation, agent_version: Option<&str>) -> Self {
+        let c = &r.password_check;
+        Self {
+            reservation_id: r.id.to_string(),
+            state: password_check_state(c, agent_version, Utc::now()),
+            checked_at: c.checked_at.map(|dt| dt.to_rfc3339()),
+            mismatch_since: c.mismatch_since.map(|dt| dt.to_rfc3339()),
+            fix_attempts: c.fix_attempts,
+            last_fix_at: c.last_fix_at.map(|dt| dt.to_rfc3339()),
+            fix_total: c.fix_total,
+        }
+    }
+}
+
+/// Result of re-applying the match password.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PasswordReapplyResponse {
+    /// Whether the agent ran `sv_password`.
+    pub applied: bool,
+    /// The agent's read-back: true = the live value now matches, false =
+    /// it still does not, null = the read-back was inconclusive (or
+    /// nothing was applied).
+    pub verified: Option<bool>,
+    /// Why it was not applied (agent error or timeout).
+    pub error: Option<String>,
+    /// The verdict after the re-apply.
+    pub password_check: PasswordCheckResponse,
 }
 
 /// One audited console command.
@@ -169,9 +234,12 @@ pub struct AdminServerCommandResponse {
     pub id: String,
     pub server_id: String,
     pub reservation_id: Option<String>,
-    pub admin_user_id: String,
+    /// Null for a command the portal sent on its own (an automatic
+    /// `set_password` re-apply).
+    pub admin_user_id: Option<String>,
     pub admin_username: Option<String>,
-    /// `raw`, `map_change`, or `action:<name>`.
+    /// `raw`, `map_change`, `action:<name>`, `update:<op>`,
+    /// `update_result:<op>`, `matchzy_overrides` or `set_password`.
     pub kind: String,
     pub command: String,
     pub output: Option<String>,
@@ -407,7 +475,7 @@ async fn audit(
     let row = CreateAdminServerCommand {
         server_id,
         reservation_id: reservation.map(|r| r.id),
-        admin_user_id: auth.user_id,
+        admin_user_id: Some(auth.user_id),
         kind,
         command,
         output: Some(console::sanitise_output(output, AUDIT_OUTPUT_MAX)),
@@ -659,6 +727,9 @@ pub async fn get_console(
             live,
             live_error,
             reservation: reservation.as_ref().map(reservation_dto),
+            password_check: reservation.as_ref().map(|r| {
+                PasswordCheckResponse::from_reservation(r, server.agent_version.as_deref())
+            }),
             holds: holds.iter().map(hold_dto).collect(),
         },
         request_id,
@@ -709,17 +780,22 @@ pub async fn get_console_history(
     let mut names: HashMap<UserId, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        let admin_username = if let Some(name) = names.get(&row.admin_user_id) {
-            name.clone()
-        } else {
-            let name = state
-                .user_service
-                .get_user(row.admin_user_id)
-                .await
-                .ok()
-                .map(|u| u.username);
-            names.insert(row.admin_user_id, name.clone());
-            name
+        let admin_username = match row.admin_user_id {
+            None => None,
+            Some(admin) => {
+                if let Some(name) = names.get(&admin) {
+                    name.clone()
+                } else {
+                    let name = state
+                        .user_service
+                        .get_user(admin)
+                        .await
+                        .ok()
+                        .map(|u| u.username);
+                    names.insert(admin, name.clone());
+                    name
+                }
+            }
         };
         out.push(command_dto(row, admin_username));
     }
@@ -734,7 +810,7 @@ fn command_dto(
         id: row.id.to_string(),
         server_id: row.server_id.to_string(),
         reservation_id: row.reservation_id.map(|r| r.to_string()),
-        admin_user_id: row.admin_user_id.to_string(),
+        admin_user_id: row.admin_user_id.map(|u| u.to_string()),
         admin_username,
         kind: row.kind.clone(),
         command: row.command.clone(),
@@ -1199,6 +1275,122 @@ pub async fn send_command(
 
     Ok(Json(DataResponse::new(
         SendCommandResponse { ok, output },
+        request_id,
+    )))
+}
+
+/// The error for an agent too old to set the password.
+fn agent_too_old(version: Option<&str>) -> ApiError {
+    let (major, minor, patch) = PASSWORD_CHECK_MIN_AGENT;
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Agent Too Old",
+        format!(
+            "the server's agent ({}) cannot set the password; it needs \
+             portal-server-agent {major}.{minor}.{patch} or later",
+            version.unwrap_or("unknown version")
+        ),
+    )
+}
+
+/// Break-glass: re-apply the live reservation's connect password on the
+/// server (§5.6). Sends the agent's `set_password` (which reads the value
+/// back), audits it as `sv_password ****`, and returns the read-back and
+/// the verdict. It re-applies the password players were given; it never
+/// rotates it.
+///
+/// Errors carry no `password_check` (the RFC 7807 body has no room for
+/// it): on a 422 from an agent that turned out not to know `set_password`
+/// nothing changed on the server, and the verdict is on the admin
+/// game-server DTO / console snapshot as before. The attempt is audited
+/// either way.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/game-servers/{server_id}/password/reapply",
+    params(("server_id" = String, Path, description = "Game server ID")),
+    responses(
+        (status = 200, description = "Re-apply sent (see applied/verified)", body = DataResponse<PasswordReapplyResponse>),
+        (status = 403, description = "Missing admin.servers.manage", body = ApiError),
+        (status = 404, description = "Server not found", body = ApiError),
+        (status = 409, description = "No live match reservation on the server, or the agent is not connected (or dropped while the command was sent)", body = ApiError),
+        (status = 422, description = "The agent is too old to set the password (needs 0.4.0+)", body = ApiError),
+    ),
+    security(("bearer_auth" = [])),
+    tag = "game_servers"
+)]
+pub async fn reapply_password(
+    State(state): State<AppState>,
+    auth: AuthenticatedUser,
+    perm_checker: PermissionChecker,
+    headers: HeaderMap,
+    Path(server_id): Path<String>,
+) -> ApiResult<Json<DataResponse<PasswordReapplyResponse>>> {
+    perm_checker
+        .require_permission(&auth, permissions::admin::SERVERS_MANAGE)
+        .await?;
+    let request_id = get_request_id(&headers);
+    let id = parse_server_id(&server_id)?;
+    let server = state
+        .game_server_registry
+        .get(id)
+        .await
+        .map_err(ApiError::from)?;
+
+    let reservation = state
+        .server_reservation_repo
+        .find_live_by_server(id)
+        .await
+        .map_err(ApiError::from)?
+        .filter(|r| password_checkable(r.status))
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "no match is loaded on this server (no configuring, ready or live reservation)",
+            )
+        })?;
+    require_connected(&state, id)?;
+    let agent_version = server.agent_version.as_deref();
+    if agent_supports_password_check(agent_version) == Some(false) {
+        return Err(agent_too_old(agent_version));
+    }
+
+    tracing::info!(
+        admin = %auth.username, admin_user_id = %auth.user_id,
+        server = %server.name, server_id = %id, reservation_id = %reservation.id,
+        match_id = %reservation.match_id,
+        "console password re-apply"
+    );
+    let outcome = state
+        .password_checker
+        .reapply(id, &reservation, Some(auth.user_id))
+        .await;
+    if outcome.unsupported {
+        return Err(agent_too_old(agent_version));
+    }
+    if outcome.agent_gone() {
+        return Err(ApiError::conflict(format!(
+            "the server's agent is not connected: {}",
+            outcome.error.as_deref().unwrap_or("no agent")
+        )));
+    }
+    tracing::info!(
+        server_id = %id, reservation_id = %reservation.id,
+        applied = outcome.applied, verified = ?outcome.verified,
+        "console password re-apply finished"
+    );
+
+    let fresh = state
+        .server_reservation_repo
+        .find_by_id(reservation.id)
+        .await
+        .map_err(ApiError::from)?
+        .unwrap_or(reservation);
+    Ok(Json(DataResponse::new(
+        PasswordReapplyResponse {
+            applied: outcome.applied,
+            verified: outcome.verified,
+            error: outcome.error,
+            password_check: PasswordCheckResponse::from_reservation(&fresh, agent_version),
+        },
         request_id,
     )))
 }

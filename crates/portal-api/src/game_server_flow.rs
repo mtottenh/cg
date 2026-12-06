@@ -1875,6 +1875,23 @@ async fn redrive_stuck_load(
         tracing::warn!(reservation_id = %reservation.id, "gave up re-driving a stuck load");
         return Ok(StuckLoad::GaveUp);
     }
+    // Say why: this resets the server (end_match) before loading again, and
+    // an unexplained reset mid-setup is hard to tell from a fault later.
+    tracing::info!(
+        reservation_id = %reservation.id, server = %server.name, server_id = %server.id,
+        match_id = %reservation.match_id,
+        gamestate = %server
+            .last_gamestate
+            .map_or_else(|| "unreported".to_string(), |g| g.to_string()),
+        heartbeat_fresh = fresh_heartbeat,
+        last_heartbeat_at = ?server.last_heartbeat_at,
+        reservation_updated_at = %reservation.updated_at,
+        stuck_after_minutes = CONFIGURING_STUCK_MINUTES,
+        attempt = reservation.retry_count + 1,
+        max_attempts = MAX_LOAD_RETRIES,
+        "load retry: no series_start since load_match and the server shows no match loaded \
+         (gamestate none or heartbeat stale); re-sending end_match + load_match"
+    );
     let id = reservation.id;
     let sent = send_load_public(state, reservation, server).await?;
     // A failed send is counted by the load-failure path; a send the agent
@@ -2775,6 +2792,7 @@ mod resume_tests {
             completed_at: None,
             failure_reason: None,
             retry_count: 0,
+            password_check: portal_domain::entities::PasswordCheck::default(),
             created_at: now,
             updated_at: now,
         }

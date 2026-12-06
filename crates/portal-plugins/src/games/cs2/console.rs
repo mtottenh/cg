@@ -227,17 +227,23 @@ const PORTAL_OWNED: &[&str] = &[
     "rcon_password",
     "sv_password",
     "tv_password",
-    "matchzy_loadmatch_url",
-    "matchzy_loadmatch",
-    "matchzy_loadbackup_url",
     "sv_downloadurl",
     "host_writeconfig",
+    // Restores a match backup: the portal's `load_backup` (which also tells
+    // the agent's update guard a match is on) is the only way.
+    "css_restore",
 ];
 const PORTAL_OWNED_PREFIXES: &[&str] = &[
     "sv_rcon_",
     "matchzy_remote_",
     "matchzy_demo_upload_",
     "logaddress_",
+    // Loading a match or a backup is the portal's (`load_match`,
+    // `load_backup`): MatchZy's own verbs and the get5-compatible ones.
+    "matchzy_loadmatch",
+    "matchzy_loadbackup",
+    "get5_loadmatch",
+    "get5_loadbackup",
 ];
 /// Verbs that run commands the check cannot see.
 const NO_ESCAPE: &[&str] = &["alias", "exec"];
@@ -263,6 +269,11 @@ pub fn exec_refusal(command: &str) -> Option<String> {
         .to_ascii_lowercase();
     if verb.is_empty() {
         return Some("empty command".to_string());
+    }
+    // The Source console accepts a quoted command name (`"rcon_password" x`),
+    // which would slip past the verb lists below.
+    if verb.contains('"') {
+        return Some("a quoted command name is not allowed".to_string());
     }
     if PORTAL_OWNED.contains(&verb.as_str())
         || PORTAL_OWNED_PREFIXES.iter().any(|p| verb.starts_with(p))
@@ -455,6 +466,19 @@ players : 1 humans, 0 bots (10/0 max) (hibernating)\n\
         assert!(exec_refusal("quit").is_some());
         assert!(exec_refusal("say hi; quit").is_some());
         assert!(exec_refusal("status\r").is_some());
+        for c in [
+            "css_restore 3",
+            "matchzy_loadmatch_url http://x",
+            "matchzy_loadbackup file.json",
+            "MatchZy_LoadBackup_Url http://x",
+            "get5_loadmatch_url http://x",
+            "get5_loadbackup file.json",
+            "\"rcon_password\" x",
+            "\"css_restore\" 3",
+        ] {
+            assert!(exec_refusal(c).is_some(), "{c}");
+        }
+        assert_eq!(exec_refusal("say \"gl hf\""), None);
     }
 
     #[test]

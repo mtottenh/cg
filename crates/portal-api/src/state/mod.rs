@@ -355,6 +355,11 @@ pub struct AppState {
     pub agent_ca: Option<Arc<CertificateAuthority>>,
     /// Accept `X-Dev-Server-Id` agent auth (tests/dev only).
     pub agent_insecure_dev_auth: bool,
+    /// Replaces the `/auth/login` + `/auth/register` per-IP limit read from
+    /// `PORTAL_AUTH_LOGIN_RATE_*` when the router is built. `None` in
+    /// production; integration tests set a generous one so suites that
+    /// register many users don't trip the 1 req/s default.
+    pub auth_login_limit_override: Option<crate::routes::rate_limit::RateLimit>,
     /// Global kill switch for the match↔server flows (§8/§11). Registry
     /// CRUD stays available; assignment/allocation/events stop.
     pub gameserver_enabled: bool,
@@ -1105,6 +1110,7 @@ impl AppState {
             agent_manager,
             agent_ca,
             agent_insecure_dev_auth,
+            auth_login_limit_override: None,
             gameserver_enabled,
             standings_service,
             tournament_match_repo,

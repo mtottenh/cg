@@ -61,10 +61,21 @@ const DEFAULT_LIMIT: RateLimit = RateLimit {
 };
 
 /// `/login`, `/register`: the credential (brute-force, Argon2) surface.
-const DEFAULT_LOGIN_LIMIT: RateLimit = RateLimit {
+pub const DEFAULT_LOGIN_LIMIT: RateLimit = RateLimit {
     burst: 20,
     per_second: 1.0,
 };
+
+/// The `/login` + `/register` limit from `PORTAL_AUTH_LOGIN_RATE_*`, or
+/// [`DEFAULT_LOGIN_LIMIT`].
+#[must_use]
+pub fn login_limit_from_env() -> RateLimit {
+    RateLimit::from_env(
+        "PORTAL_AUTH_LOGIN_RATE_BURST",
+        "PORTAL_AUTH_LOGIN_RATE_PER_SECOND",
+        DEFAULT_LOGIN_LIMIT,
+    )
+}
 
 /// The credential endpoints, without the limiter layer.
 fn credential_routes() -> Router<AppState> {
@@ -85,8 +96,9 @@ fn session_routes() -> Router<AppState> {
         .route("/steam/callback", get(steam_auth::steam_callback))
 }
 
-/// Auth routes.
-pub fn routes() -> Router<AppState> {
+/// Auth routes. `login_limit` replaces the credential bucket's
+/// environment-configured limit (tests); `None` reads the environment.
+pub fn routes(login_limit: Option<RateLimit>) -> Router<AppState> {
     if trust_forwarded_for() {
         tracing::warn!(
             "PORTAL_TRUST_FORWARDED_FOR is set — auth rate limiting keys on X-Forwarded-For/X-Real-IP. \
@@ -95,11 +107,7 @@ pub fn routes() -> Router<AppState> {
     }
     let credentials = limit_per_ip(
         credential_routes(),
-        RateLimit::from_env(
-            "PORTAL_AUTH_LOGIN_RATE_BURST",
-            "PORTAL_AUTH_LOGIN_RATE_PER_SECOND",
-            DEFAULT_LOGIN_LIMIT,
-        ),
+        login_limit.unwrap_or_else(login_limit_from_env),
     );
     let sessions = limit_per_ip(
         session_routes(),

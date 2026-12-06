@@ -1040,7 +1040,7 @@ async fn test_logout_all_requires_auth() {
 /// an address does not stop that address's sessions refreshing.
 #[tokio::test]
 async fn test_credential_endpoints_have_their_own_stricter_bucket() {
-    let app = TestApp::new().await;
+    let app = TestApp::new_with_production_login_limit().await;
     let response = app
         .post_json_no_auth(
             "/v1/auth/register",

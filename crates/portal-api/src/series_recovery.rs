@@ -18,7 +18,9 @@ use portal_core::ids::{
     PlayerId, TournamentMatchGameId, TournamentMatchId, TournamentRegistrationId,
 };
 use portal_core::types::DemoStatus;
-use portal_domain::entities::{DemoPlayer, TournamentMatch, TournamentMatchGame};
+use portal_domain::entities::{
+    DemoPlayer, ParsedDemoMetadata, TournamentMatch, TournamentMatchGame,
+};
 use portal_domain::repositories::{DemoMatchLinkWithData, TournamentMatchGameRepository};
 use std::collections::{HashMap, HashSet};
 
@@ -128,6 +130,14 @@ pub struct MapWinRules {
 
 impl Default for MapWinRules {
     /// CS2 / MatchZy competitive defaults: MR12, MR3 overtime.
+    ///
+    /// Assumes the server runs MatchZy's stock `live.cfg` (which sets
+    /// exactly these) unless the tournament overrides them through
+    /// `settings.game_server.cvars`, which land in the reservation's config
+    /// and are read by [`MapWinRules::from_cvars`]. A server with a
+    /// customised `live.cfg` and no matching tournament cvars would be
+    /// judged by the wrong rules; the portal emitting the round cvars it
+    /// assumes into every config would remove that gap.
     fn default() -> Self {
         Self {
             max_rounds: 24,
@@ -196,38 +206,47 @@ impl MapWinRules {
         if !self.overtime || ot <= 0 || ot % 2 != 0 {
             return false;
         }
-        // Overtime k (from 0) starts level at half + k*ot; it is won by
-        // reaching half + k*ot + ot/2 + 1 with the loser not yet at
-        // half + k*ot + ot/2.
-        let excess = winner - (half + ot / 2 + 1);
-        if excess < 0 || excess % ot != 0 {
+        // Each overtime is `ot` rounds, `ot / 2` won per side to draw it:
+        // overtime k (from 0) starts level at half + k*step (step = ot/2)
+        // and is won by reaching half + k*step + step + 1 with the loser
+        // still below half + (k+1)*step (MR3: 16-12..14, 19-15..17, ...).
+        let step = ot / 2;
+        let excess = winner - (half + step + 1);
+        if excess < 0 || excess % step != 0 {
             return false;
         }
-        let base = half + (excess / ot) * ot;
-        loser >= base && loser < base + ot / 2
+        let base = half + (excess / step) * step;
+        loser >= base && loser < base + step
     }
 }
 
-/// Rounds a parsed demo recorded (its final score's sum): of several demos
-/// of one game, the longest is the map's real end — a shorter one is an
-/// abandoned or restarted attempt.
-fn rounds_played(data: &DemoMatchLinkWithData) -> i32 {
-    data.demo.metadata.as_ref().map_or(-1, |m| {
-        (m.team1_score.saturating_add(m.team2_score)).max(m.total_rounds)
-    })
+/// Rounds a parsed demo recorded: the sum of its final score.
+fn rounds_played(meta: &ParsedDemoMetadata) -> i32 {
+    meta.team1_score.saturating_add(meta.team2_score)
+}
+
+/// A demo's map result in registration terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DemoResult {
+    s1: i32,
+    s2: i32,
+    winner: TournamentRegistrationId,
+    rounds: i32,
+    duration: Option<i32>,
 }
 
 /// Fill the unfinished game rows of `match_` from parsed demos linked to it.
 ///
 /// A demo is used for a game only when: it is parsed (metadata present);
 /// its link names the game (or, unlinked by number, its map is the map of
-/// exactly one unfinished game); of the demos for that game it recorded the
-/// most rounds; its map is named and is the game's map (a game with no map
-/// is never filled); its final score is a completed map under `rules`
-/// ([`MapWinRules::is_completed`]: no draws, no maps stopped part-way); and
-/// its team labels map to the registrations unambiguously
-/// ([`demo_team1_is_participant1`]). Never touches a decided match. Best
-/// effort: failures are logged and the game stays open.
+/// exactly one unfinished game); its map is named and is the game's map (a
+/// game with no map is never filled); its final score is a completed map
+/// under `rules` ([`MapWinRules::is_completed`]: no draws, no maps stopped
+/// part-way); and its team labels map to the registrations unambiguously
+/// ([`demo_team1_is_participant1`]). Of several such demos for one game,
+/// all must agree on the winner (else the game is left alone); the longest
+/// is then used. Never touches a decided or terminal match. Best effort:
+/// failures are logged and the game stays open.
 pub async fn fill_lost_maps_from_demos(
     state: &AppState,
     match_: &TournamentMatch,
@@ -235,7 +254,7 @@ pub async fn fill_lost_maps_from_demos(
     rules: Option<MapWinRules>,
 ) -> DemoFill {
     let mut outcome = DemoFill::default();
-    if match_.status.is_decided() || match_.winner_registration_id.is_some() {
+    if match_.status.is_terminal() || match_.winner_registration_id.is_some() {
         return outcome;
     }
     let (Some(reg1), Some(reg2)) = (
@@ -267,9 +286,11 @@ pub async fn fill_lost_maps_from_demos(
         return outcome;
     }
 
-    // Each open game's best (longest) parsed demo.
-    let mut best: HashMap<TournamentMatchGameId, (&TournamentMatchGame, &DemoMatchLinkWithData)> =
-        HashMap::new();
+    // Each open game's parsed demos.
+    let mut by_game: HashMap<
+        TournamentMatchGameId,
+        (&TournamentMatchGame, Vec<&DemoMatchLinkWithData>),
+    > = HashMap::new();
     for data in &demos {
         let demo = &data.demo;
         let game = if let Some(n) = data.link.game_number {
@@ -296,15 +317,13 @@ pub async fn fill_lost_maps_from_demos(
             }
             continue;
         }
-        best.entry(game.id)
-            .and_modify(|current| {
-                if rounds_played(data) > rounds_played(current.1) {
-                    *current = (game, data);
-                }
-            })
-            .or_insert((game, data));
+        by_game
+            .entry(game.id)
+            .or_insert_with(|| (game, Vec::new()))
+            .1
+            .push(data);
     }
-    if best.is_empty() {
+    if by_game.is_empty() {
         return outcome;
     }
     let Some(rules) = rules else {
@@ -319,74 +338,58 @@ pub async fn fill_lost_maps_from_demos(
     ) else {
         return outcome;
     };
+    let sides = Sides {
+        reg1,
+        reg2,
+        roster1: &roster1,
+        roster2: &roster2,
+    };
 
-    let mut chosen: Vec<_> = best.into_values().collect();
-    chosen.sort_by_key(|(game, _)| game.game_number);
-    for (game, data) in chosen {
-        let demo = &data.demo;
-        let Some(meta) = demo.metadata.as_ref() else {
-            continue;
-        };
+    let mut per_game: Vec<_> = by_game.into_values().collect();
+    per_game.sort_by_key(|(game, _)| game.game_number);
+    for (game, candidates) in per_game {
         let Some(map_id) = game.map_id.as_deref().filter(|m| !m.trim().is_empty()) else {
             tracing::warn!(match_id = %match_.id, game_number = game.game_number,
-                demo_id = %demo.id,
-                "demo fallback: the game has no map to check the demo against; left for an admin");
+                "demo fallback: the game has no map to check its demos against; left for an admin");
             continue;
         };
-        if !same_map(map_id, &meta.map_name) {
-            tracing::warn!(match_id = %match_.id, game_number = game.game_number,
-                demo_id = %demo.id, game_map = map_id, demo_map = %meta.map_name,
-                "demo fallback: demo map differs from the game's; left for an admin");
+        // Completed demos of this game's map, in registration terms. A
+        // partial demo (a restarted or abandoned attempt) says nothing,
+        // however long it is.
+        let results: Vec<DemoResult> = candidates
+            .iter()
+            .filter_map(|data| demo_result(match_.id, game, map_id, data, &rules, &sides))
+            .collect();
+        let Some(first) = results.first() else {
             continue;
-        }
-        let (hi, lo) = (
-            meta.team1_score.max(meta.team2_score),
-            meta.team1_score.min(meta.team2_score),
-        );
-        if !rules.is_completed(hi, lo) {
-            tracing::warn!(match_id = %match_.id, game_number = game.game_number,
-                demo_id = %demo.id, team1_score = meta.team1_score,
-                team2_score = meta.team2_score, ?rules,
-                "demo fallback: the demo's score is not a finished map; left for an admin");
-            continue;
-        }
-        let on = |label: &str| -> Vec<&DemoPlayer> {
-            data.players
-                .iter()
-                .filter(|p| p.team_name.as_deref().is_some_and(|t| t == label))
-                .collect()
         };
-        if meta.team1_name.is_empty() || meta.team1_name == meta.team2_name {
-            continue;
-        }
-        let Some(straight) = demo_team1_is_participant1(
-            &on(&meta.team1_name),
-            &on(&meta.team2_name),
-            &roster1,
-            &roster2,
-        ) else {
+        if results.iter().any(|r| r.winner != first.winner) {
             tracing::warn!(match_id = %match_.id, game_number = game.game_number,
-                demo_id = %demo.id,
-                "demo fallback: demo teams do not map to the registrations unambiguously; \
+                demos = results.len(),
+                "demo fallback: completed demos of the game disagree on the winner; \
                  left for an admin");
             continue;
+        }
+        // All agree: the longest is the map's real end (tie-break only).
+        let Some(chosen) = results.iter().max_by_key(|r| r.rounds).copied() else {
+            continue;
         };
-        let (s1, s2) = if straight {
-            (meta.team1_score, meta.team2_score)
-        } else {
-            (meta.team2_score, meta.team1_score)
-        };
-        let winner = if s1 > s2 { reg1 } else { reg2 };
-        let duration = meta.duration_seconds.and_then(|d| i32::try_from(d).ok());
         match state
             .tournament_match_game_repo
-            .submit_result(game.id, s1, s2, winner, duration, None)
+            .submit_result(
+                game.id,
+                chosen.s1,
+                chosen.s2,
+                chosen.winner,
+                chosen.duration,
+                None,
+            )
             .await
         {
             Ok(_) => {
                 outcome.filled += 1;
                 tracing::info!(match_id = %match_.id, game_number = game.game_number,
-                    demo_id = %demo.id, s1, s2,
+                    s1 = chosen.s1, s2 = chosen.s2,
                     "map result recovered from its demo (the server's map_result was lost)");
             }
             Err(e) => {
@@ -396,6 +399,78 @@ pub async fn fill_lost_maps_from_demos(
         }
     }
     outcome
+}
+
+/// The two registrations and their rosters.
+struct Sides<'a> {
+    reg1: TournamentRegistrationId,
+    reg2: TournamentRegistrationId,
+    roster1: &'a Roster,
+    roster2: &'a Roster,
+}
+
+/// One demo's result for `game`, or `None` (logged) when the demo cannot
+/// stand for the map: another map, not a completed map under `rules`, or
+/// teams that do not map to the registrations unambiguously.
+fn demo_result(
+    match_id: TournamentMatchId,
+    game: &TournamentMatchGame,
+    map_id: &str,
+    data: &DemoMatchLinkWithData,
+    rules: &MapWinRules,
+    sides: &Sides<'_>,
+) -> Option<DemoResult> {
+    let demo = &data.demo;
+    let meta = demo.metadata.as_ref()?;
+    if !same_map(map_id, &meta.map_name) {
+        tracing::warn!(match_id = %match_id, game_number = game.game_number,
+            demo_id = %demo.id, game_map = map_id, demo_map = %meta.map_name,
+            "demo fallback: demo map differs from the game's; not used");
+        return None;
+    }
+    let (hi, lo) = (
+        meta.team1_score.max(meta.team2_score),
+        meta.team1_score.min(meta.team2_score),
+    );
+    if !rules.is_completed(hi, lo) {
+        tracing::info!(match_id = %match_id, game_number = game.game_number,
+            demo_id = %demo.id, team1_score = meta.team1_score,
+            team2_score = meta.team2_score, ?rules,
+            "demo fallback: the demo's score is not a finished map; not used");
+        return None;
+    }
+    if meta.team1_name.is_empty() || meta.team1_name == meta.team2_name {
+        return None;
+    }
+    let on = |label: &str| -> Vec<&DemoPlayer> {
+        data.players
+            .iter()
+            .filter(|p| p.team_name.as_deref().is_some_and(|t| t == label))
+            .collect()
+    };
+    let Some(straight) = demo_team1_is_participant1(
+        &on(&meta.team1_name),
+        &on(&meta.team2_name),
+        sides.roster1,
+        sides.roster2,
+    ) else {
+        tracing::warn!(match_id = %match_id, game_number = game.game_number,
+            demo_id = %demo.id,
+            "demo fallback: demo teams do not map to the registrations unambiguously; not used");
+        return None;
+    };
+    let (s1, s2) = if straight {
+        (meta.team1_score, meta.team2_score)
+    } else {
+        (meta.team2_score, meta.team1_score)
+    };
+    Some(DemoResult {
+        s1,
+        s2,
+        winner: if s1 > s2 { sides.reg1 } else { sides.reg2 },
+        rounds: rounds_played(meta),
+        duration: meta.duration_seconds.and_then(|d| i32::try_from(d).ok()),
+    })
 }
 
 #[cfg(test)]
@@ -492,15 +567,46 @@ mod tests {
         assert!(!mr12.is_completed(14, 10));
         assert!(!mr12.is_completed(13, 13));
         assert!(!mr12.is_completed(3, 7));
-        // MR3 overtimes: 16-12..16-14, then 19-? is mid-OT, 22-18..22-20.
+        // MR3 overtimes (+3 per side each): OT1 16-12..14, OT2 19-15..17,
+        // OT3 22-18..20.
         assert!(mr12.is_completed(16, 12));
         assert!(mr12.is_completed(16, 14));
         assert!(!mr12.is_completed(16, 15));
         assert!(!mr12.is_completed(16, 11));
         assert!(!mr12.is_completed(15, 12));
-        assert!(!mr12.is_completed(19, 16));
+        assert!(mr12.is_completed(19, 15));
+        assert!(mr12.is_completed(19, 16));
+        assert!(mr12.is_completed(19, 17));
+        assert!(!mr12.is_completed(19, 18));
+        assert!(!mr12.is_completed(19, 14));
+        assert!(!mr12.is_completed(18, 15));
+        assert!(mr12.is_completed(22, 18));
         assert!(mr12.is_completed(22, 19));
+        assert!(mr12.is_completed(22, 20));
         assert!(!mr12.is_completed(22, 17));
+        assert!(!mr12.is_completed(22, 21));
+        // MR15 (30 rounds), MR3 OT: 16 in regulation, 19-15..17, 22-18..20.
+        let mr15 = MapWinRules {
+            max_rounds: 30,
+            ..mr12
+        };
+        assert!(mr15.is_completed(16, 14));
+        assert!(!mr15.is_completed(16, 15));
+        assert!(mr15.is_completed(19, 15));
+        assert!(mr15.is_completed(19, 17));
+        assert!(!mr15.is_completed(19, 18));
+        assert!(mr15.is_completed(22, 18));
+        assert!(mr15.is_completed(22, 20));
+        assert!(!mr15.is_completed(13, 5));
+        // Two-round overtimes (MR1): 14-12, 15-13, ... ; 14-13 is not.
+        let ot2 = MapWinRules {
+            overtime_max_rounds: 2,
+            ..mr12
+        };
+        assert!(ot2.is_completed(14, 12));
+        assert!(ot2.is_completed(15, 13));
+        assert!(!ot2.is_completed(14, 13));
+        assert!(!ot2.is_completed(15, 12));
         // No overtime: only regulation wins.
         let no_ot = MapWinRules {
             overtime: false,

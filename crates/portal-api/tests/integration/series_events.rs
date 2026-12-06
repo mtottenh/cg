@@ -577,9 +577,10 @@ async fn test_reconciler_ignores_a_partial_demo() {
 }
 
 /// Two demos of the same game — the aborted first attempt (7-3) and the
-/// replayed map that finished in overtime (16-14) — the longest is the map.
+/// replayed map that finished in overtime (16-14) — the completed one is
+/// the map.
 #[tokio::test]
-async fn test_reconciler_prefers_the_longest_demo_of_a_game() {
+async fn test_reconciler_uses_the_overtime_demo_over_an_aborted_one() {
     let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
     let (match_id, reg1, _reg2) =
         one_map_and_a_demo(&app, &state, "settle-longest", &[(7, 3), (16, 14)]).await;
@@ -598,10 +599,67 @@ async fn test_reconciler_prefers_the_longest_demo_of_a_game() {
     assert_eq!(claim["claimed_participant2_score"], 0);
 }
 
+/// A longer demo that stopped part-way (11-10, the aborted first attempt)
+/// loses to the shorter completed one (13-2): only completed maps count,
+/// length is merely a tie-break among them.
+#[tokio::test]
+async fn test_reconciler_uses_the_completed_demo_not_the_longest() {
+    let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (match_id, reg1, _reg2) =
+        one_map_and_a_demo(&app, &state, "settle-completed", &[(11, 10), (13, 2)]).await;
+
+    let _agent = idle_agent_for(&mut app, &state, &match_id).await;
+    silent_pass(&app, &state, &match_id).await;
+
+    assert_eq!(
+        game_row(&app, &match_id, 2).await,
+        (Some(13), Some(2), Some(reg1))
+    );
+    assert_eq!(reservation_state(&app, &match_id).await.0, "completed");
+}
+
+/// Two completed demos of one game that disagree on the winner: neither is
+/// trusted, the game stays open and the series goes to an admin.
+#[tokio::test]
+async fn test_reconciler_skips_conflicting_completed_demos() {
+    let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (match_id, _reg1, _reg2) =
+        one_map_and_a_demo(&app, &state, "settle-conflict", &[(13, 5), (3, 13)]).await;
+
+    let _agent = idle_agent_for(&mut app, &state, &match_id).await;
+    silent_pass(&app, &state, &match_id).await;
+
+    assert_eq!(game_row(&app, &match_id, 2).await, (None, None, None));
+    assert_eq!(reservation_state(&app, &match_id).await.0, "failed");
+    assert_eq!(claim_count(&app, &match_id).await, 0);
+}
+
+/// A cancelled match's silent reservation: no map rows from demos, no
+/// claim; the reservation is cancelled, not failed.
+#[tokio::test]
+async fn test_cancelled_match_is_not_settled_from_demos() {
+    let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
+    let (match_id, _reg1, _reg2) =
+        one_map_and_a_demo(&app, &state, "settle-cancelled", &[(13, 4)]).await;
+    sqlx::query("UPDATE tournament_matches SET status = 'cancelled' WHERE id = $1::uuid")
+        .bind(&match_id)
+        .execute(app.pool())
+        .await
+        .unwrap();
+
+    let _agent = idle_agent_for(&mut app, &state, &match_id).await;
+    silent_pass(&app, &state, &match_id).await;
+
+    assert_eq!(game_row(&app, &match_id, 2).await, (None, None, None));
+    assert_eq!(claim_count(&app, &match_id).await, 0);
+    assert_eq!(reservation_state(&app, &match_id).await.0, "cancelled");
+}
+
 /// The match was decided some other way while the reservation sat silent
 /// (its winner is set; a terminal status would have released the server
 /// earlier in the pass, but a decision can land between the two): the
-/// reconciler neither fills maps from demos nor submits a claim for it.
+/// reconciler neither fills maps from demos nor submits a claim for it,
+/// and releases the reservation as completed with a neutral reason.
 #[tokio::test]
 async fn test_reconciler_leaves_a_decided_match_alone() {
     let (mut app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
@@ -621,6 +679,10 @@ async fn test_reconciler_leaves_a_decided_match_alone() {
     assert_eq!(claim_count(&app, &match_id).await, 0);
     let (status, p1, p2) = match_row(&app, &match_id).await;
     assert_eq!((status.as_str(), p1, p2), ("in_progress", Some(1), Some(0)));
+    // Released quietly: not failed, no "reload the match" for an admin.
+    let (status, reason) = reservation_state(&app, &match_id).await;
+    assert_eq!(status, "completed");
+    assert_eq!(reason.as_deref(), Some("the match was already decided"));
     let winner: Option<uuid::Uuid> = sqlx::query_scalar(
         "SELECT winner_registration_id FROM tournament_matches WHERE id = $1::uuid",
     )

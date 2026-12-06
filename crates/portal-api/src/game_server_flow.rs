@@ -1967,6 +1967,29 @@ async fn reconcile_stale(
             state.server_reservation_repo.touch(reservation.id).await?;
             return Ok(false);
         }
+        RecordedSeries::AlreadyOver { decided } => {
+            // Not a failure and nothing for an admin to reload: the match
+            // is over. Release quietly with a neutral reason.
+            let (status, label, reason) = if decided {
+                (
+                    ReservationStatus::Completed,
+                    "completed",
+                    "the match was already decided",
+                )
+            } else {
+                (
+                    ReservationStatus::Cancelled,
+                    "cancelled",
+                    "the match already ended",
+                )
+            };
+            state
+                .server_reservation_repo
+                .release(reservation.id, status, Some(reason))
+                .await?;
+            broadcast_assignment(state, reservation.match_id, label, None, None);
+            return Ok(true);
+        }
         RecordedSeries::Undecided => {}
     }
 
@@ -2003,6 +2026,9 @@ enum RecordedSeries {
     WaitForDemo,
     /// Not decided: needs an admin.
     Undecided,
+    /// The match was decided (`decided`) or ended without a result
+    /// elsewhere: release the reservation, nothing to settle.
+    AlreadyOver { decided: bool },
 }
 
 /// Settle a series the server no longer holds from the maps the portal
@@ -2014,13 +2040,14 @@ async fn settle_from_recorded_maps(
     reservation: &ServerReservation,
 ) -> Result<RecordedSeries, DomainError> {
     let match_ = get_match(state, reservation.match_id).await?;
-    if match_.status.is_decided() || match_.winner_registration_id.is_some() {
-        // Decided some other way (an admin entered the result, a forfeit):
-        // the recorded maps must not reopen it — no game rows filled, no
-        // claim.
+    if match_.status.is_terminal() || match_.winner_registration_id.is_some() {
+        // Decided or ended some other way (an admin entered the result, a
+        // forfeit, a cancel): the recorded maps must not reopen it — no
+        // game rows filled, no claim. The reservation is simply released.
         tracing::info!(reservation_id = %reservation.id, match_id = %reservation.match_id,
-            status = %match_.status, "silent series' match is already decided; not settling it");
-        return Ok(RecordedSeries::Undecided);
+            status = %match_.status, "silent series' match is already over; not settling it");
+        let decided = match_.status.is_decided() || match_.winner_registration_id.is_some();
+        return Ok(RecordedSeries::AlreadyOver { decided });
     }
     let mut games = state
         .tournament_match_game_repo

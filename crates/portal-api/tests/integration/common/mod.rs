@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use portal_api::adapters::{EvidenceStorageBackend, S3EvidenceStorageAdapter};
 use portal_api::app::create_app;
+use portal_api::routes::rate_limit::RateLimit;
 use portal_api::state::AppState;
 use portal_api::steam_openid::SteamOpenIdVerifier;
 use portal_api::steam_workshop::WorkshopMetadataProvider;
@@ -41,6 +42,39 @@ impl TestApp {
         )))
     }
 
+    /// Credential-endpoint limit for tests: suites register and log in far
+    /// more users per address than the production 1 req/s allows.
+    const TEST_LOGIN_LIMIT: RateLimit = RateLimit {
+        burst: 10_000,
+        per_second: 1_000.0,
+    };
+
+    /// The application router for `state`, with the generous test login
+    /// limit unless the state already carries one.
+    fn build_app(mut state: AppState) -> Router {
+        state
+            .auth_login_limit_override
+            .get_or_insert(Self::TEST_LOGIN_LIMIT);
+        Self::with_connect_info(create_app(state))
+    }
+
+    /// Like [`TestApp::new`], with the production login/register limit
+    /// (env or default) instead of the generous test one.
+    pub async fn new_with_production_login_limit() -> Self {
+        Self::init_tracing();
+
+        let db = TestDb::new().await;
+        let mut state = AppState::new(db.pool.clone(), "test-jwt-secret").await;
+        state.auth_login_limit_override = Some(portal_api::routes::auth::login_limit_from_env());
+        let app = Self::build_app(state);
+
+        Self {
+            app,
+            db,
+            server_addr: None,
+        }
+    }
+
     /// Initialize tracing (once per process).
     fn init_tracing() {
         static INIT: std::sync::Once = std::sync::Once::new();
@@ -65,7 +99,7 @@ impl TestApp {
         let state = AppState::new(db.pool.clone(), "test-jwt-secret")
             .await
             .with_demo_bucket_allowlist(vec!["test-bucket".to_string()]);
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,
@@ -83,7 +117,7 @@ impl TestApp {
         let db = TestDb::new().await;
         let mut state = AppState::new(db.pool.clone(), "test-jwt-secret").await;
         state.agent_insecure_dev_auth = true;
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,
@@ -103,7 +137,7 @@ impl TestApp {
         let mut state = AppState::new(db.pool.clone(), "test-jwt-secret").await;
         state.agent_insecure_dev_auth = true;
         state.gameserver_enabled = true;
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,
@@ -122,7 +156,7 @@ impl TestApp {
         let db = TestDb::new().await;
         let mut state = AppState::new(db.pool.clone(), "test-jwt-secret").await;
         state.agent_insecure_dev_auth = true;
-        let app = Self::with_connect_info(create_app(state.clone()));
+        let app = Self::build_app(state.clone());
 
         (
             Self {
@@ -144,7 +178,7 @@ impl TestApp {
         let state = AppState::new(db.pool.clone(), "test-jwt-secret")
             .await
             .with_steam_verifier(verifier);
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,
@@ -163,7 +197,7 @@ impl TestApp {
         let state = AppState::new(db.pool.clone(), "test-jwt-secret")
             .await
             .with_workshop_metadata(provider);
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,
@@ -182,7 +216,7 @@ impl TestApp {
         let state = AppState::new(db.pool.clone(), "test-jwt-secret")
             .await
             .with_cs2_demo_url_unchecked(demo_service_url.to_string());
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,
@@ -220,7 +254,7 @@ impl TestApp {
         let state = AppState::new(db.pool.clone(), "test-jwt-secret")
             .await
             .with_evidence_storage(storage, bucket.to_string());
-        let app = Self::with_connect_info(create_app(state));
+        let app = Self::build_app(state);
 
         Self {
             app,

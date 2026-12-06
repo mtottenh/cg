@@ -989,6 +989,8 @@ fn filter_broadcast_for_connection(
             team1_score: score.team1_score,
             team2_score: score.team2_score,
             round_number: score.round_number,
+            team1_maps_won: score.maps_won.map(|(p1, _)| p1),
+            team2_maps_won: score.maps_won.map(|(_, p2)| p2),
         }),
         LobbyBroadcast::CoinFlipResult(result) => Some(ServerMessage::CoinFlipResult {
             winner_registration_id: result.winner_registration_id.to_string(),

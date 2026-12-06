@@ -1074,14 +1074,15 @@ async fn process_event(
         }
         "round_end" => {
             state.server_reservation_repo.touch(reservation.id).await?;
-            broadcast_live_score(state, reservation, &event.payload);
+            broadcast_live_score(state, reservation, &event.payload, None);
             // Halftime-blocked roster edits retry on the next round (§6.8).
             retry_applying_substitutions(state, reservation).await;
         }
         "map_result" => {
             state.server_reservation_repo.touch(reservation.id).await?;
             apply_map_result(state, reservation, event).await?;
-            broadcast_live_score(state, reservation, &event.payload);
+            let maps_won = record_series_progress(state, reservation.match_id).await;
+            broadcast_live_score(state, reservation, &event.payload, maps_won);
         }
         "series_end" => {
             apply_series_end(state, reservation, event).await?;
@@ -1143,6 +1144,40 @@ async fn apply_map_result(
             .await?;
     }
     Ok(())
+}
+
+/// Persist the series tally (maps won, from the recorded game rows) on the
+/// match while it is still being played, so the match shows `1-0` after the
+/// first map instead of `0-0` until `series_end`. Never decides the match —
+/// `series_end` (or an entered result) stays the authority for that.
+/// Best effort: returns the tally, or `None` when it could not be read.
+async fn record_series_progress(
+    state: &AppState,
+    match_id: TournamentMatchId,
+) -> Option<(i32, i32)> {
+    let match_ = get_match(state, match_id).await.ok()?;
+    let games = state
+        .tournament_match_game_repo
+        .list_by_match(match_id)
+        .await
+        .ok()?;
+    let (_, p1, p2) = tally_finished_maps(
+        games.iter().map(|g| g.winner_registration_id),
+        match_.participant1_registration_id,
+        match_.participant2_registration_id,
+    );
+    let tally = (
+        i32::try_from(p1).unwrap_or(i32::MAX),
+        i32::try_from(p2).unwrap_or(i32::MAX),
+    );
+    if let Err(e) = state
+        .tournament_match_repo
+        .set_series_progress(match_id, tally.0, tally.1)
+        .await
+    {
+        tracing::warn!(match_id = %match_id, error = %e, "could not record the series tally");
+    }
+    Some(tally)
 }
 
 async fn apply_series_end(
@@ -1428,6 +1463,7 @@ fn broadcast_live_score(
     state: &AppState,
     reservation: &ServerReservation,
     payload: &serde_json::Value,
+    maps_won: Option<(i32, i32)>,
 ) {
     let (s1, s2) = team_scores(payload);
     if let Some(lobby) = state.veto_lobby_manager.get_lobby(&reservation.match_id) {
@@ -1441,6 +1477,7 @@ fn broadcast_live_score(
             round_number: payload
                 .get("round_number")
                 .and_then(serde_json::Value::as_i64),
+            maps_won,
         }));
     }
 }

@@ -969,6 +969,18 @@ pub trait TournamentMatchRepository: Send + Sync {
     /// player stats are never counted a second time.
     async fn clear_result(&self, id: TournamentMatchId) -> Result<TournamentMatch, DomainError>;
 
+    /// Record the maps-won tally of a series still being played
+    /// (`participant1_score`/`participant2_score`) WITHOUT deciding it: no
+    /// winner, no status change. Only applies while the match is undecided
+    /// and in play (`pick_ban`/`in_progress`); returns whether a row changed.
+    /// The final result is still written by result settlement.
+    async fn set_series_progress(
+        &self,
+        id: TournamentMatchId,
+        participant1_maps: i32,
+        participant2_maps: i32,
+    ) -> Result<bool, DomainError>;
+
     /// Schedule a match.
     async fn schedule(
         &self,

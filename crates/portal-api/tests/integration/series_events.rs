@@ -142,3 +142,77 @@ async fn test_end_of_map_burst_is_accepted_and_enroll_stays_limited() {
         StatusCode::OK
     );
 }
+
+// =============================================================================
+// Per-map series score
+// =============================================================================
+
+/// Create the game rows the veto would have (maps in play order).
+async fn seed_games(state: &portal_api::state::AppState, match_id: &str, maps: &[&str]) {
+    use portal_domain::repositories::{CreateTournamentMatchGame, TournamentMatchGameRepository};
+    for (i, map) in maps.iter().enumerate() {
+        state
+            .tournament_match_game_repo
+            .create(CreateTournamentMatchGame {
+                match_id: match_id.parse().unwrap(),
+                game_number: i32::try_from(i + 1).unwrap(),
+                map_id: Some((*map).to_string()),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+fn map_result(mid: i64, map_number: i64, s1: i64, s2: i64) -> serde_json::Value {
+    json!({
+        "event": "map_result", "matchid": mid, "map_number": map_number,
+        "winner": {"side": "2", "team": if s1 > s2 { "team1" } else { "team2" }},
+        "team1": {"score": s1, "series_score": 0},
+        "team2": {"score": s2, "series_score": 0},
+    })
+}
+
+async fn match_row(app: &TestApp, match_id: &str) -> (String, Option<i32>, Option<i32>) {
+    sqlx::query_as(
+        "SELECT status, participant1_score, participant2_score \
+         FROM tournament_matches WHERE id = $1::uuid",
+    )
+    .bind(match_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap()
+}
+
+/// Each `map_result` updates the match's maps-won tally while the series
+/// is still being played, without deciding the match.
+#[tokio::test]
+async fn test_map_result_updates_the_series_score() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (match_id, mid, token) = live_reservation(&app, &state, "map-tally").await;
+    seed_games(&state, &match_id, &["de_nuke", "de_ancient", "de_mirage"]).await;
+
+    assert_eq!(
+        post_event(&app, &token, &map_result(mid, 0, 13, 9)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        match_row(&app, &match_id).await,
+        ("in_progress".to_string(), Some(1), Some(0))
+    );
+
+    assert_eq!(
+        post_event(&app, &token, &map_result(mid, 1, 7, 13)).await,
+        StatusCode::OK
+    );
+    let (status, p1, p2) = match_row(&app, &match_id).await;
+    assert_eq!((status.as_str(), p1, p2), ("in_progress", Some(1), Some(1)));
+    let winner: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT winner_registration_id FROM tournament_matches WHERE id = $1::uuid",
+    )
+    .bind(&match_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert!(winner.is_none(), "a map result must not decide the match");
+}

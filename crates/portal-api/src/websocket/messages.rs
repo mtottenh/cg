@@ -168,6 +168,12 @@ pub enum ServerMessage {
         team2_score: i32,
         /// Rounds played, when known.
         round_number: Option<i64>,
+        /// Maps won so far by participant 1 — sent with `map_result`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        team1_maps_won: Option<i32>,
+        /// Maps won so far by participant 2 — sent with `map_result`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        team2_maps_won: Option<i32>,
     },
     /// Timeout warning.
     ///
@@ -384,6 +390,9 @@ pub struct LiveScoreBroadcast {
     pub team2_score: i32,
     /// Rounds played on the current map, when known.
     pub round_number: Option<i64>,
+    /// Series tally `(participant 1, participant 2)` in maps won, when the
+    /// update follows a finished map.
+    pub maps_won: Option<(i32, i32)>,
 }
 
 /// Chat message broadcast.

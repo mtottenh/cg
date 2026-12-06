@@ -1034,3 +1034,59 @@ async fn test_logout_all_requires_auth() {
         .await;
     response.assert_status(StatusCode::UNAUTHORIZED);
 }
+
+/// `/login` and `/register` share a strict per-IP bucket (burst 20, then
+/// 1 req/s); `/refresh` has its own, so a flood of credential attempts from
+/// an address does not stop that address's sessions refreshing.
+#[tokio::test]
+async fn test_credential_endpoints_have_their_own_stricter_bucket() {
+    let app = TestApp::new().await;
+    let response = app
+        .post_json_no_auth(
+            "/v1/auth/register",
+            &json!({
+                "username": "bucketuser",
+                "email": "bucketuser@example.com",
+                "password": "SecurePass123!",
+                "display_name": "Bucket User"
+            }),
+        )
+        .await;
+    response.assert_status(StatusCode::CREATED);
+    let refresh_token = response.json::<serde_json::Value>()["data"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Invalid registrations: rejected before any password hashing, so the
+    // loop runs well inside the bucket's refill time.
+    let mut statuses = Vec::new();
+    for _ in 0..40 {
+        statuses.push(
+            app.post_json_no_auth("/v1/auth/register", &json!({}))
+                .await
+                .status,
+        );
+    }
+    assert!(
+        statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+        "register must be limited: {statuses:?}"
+    );
+    // Same bucket as /login.
+    let login = app
+        .post_json_no_auth(
+            "/v1/auth/login",
+            &json!({"username_or_email": "bucketuser", "password": "SecurePass123!"}),
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // /refresh is not.
+    let response = app
+        .post_json_no_auth(
+            "/v1/auth/refresh",
+            &json!({ "refresh_token": refresh_token.as_str() }),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+}

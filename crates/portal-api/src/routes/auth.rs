@@ -28,14 +28,21 @@
 //!
 //! # Tuning
 //!
-//! Defaults: a burst of 20 requests, 5 req/s sustained. Generous enough that
-//! integration tests (which hammer login/register) and a LAN event behind one
-//! address don't trip the limiter, tight enough that a single IP can't spam a
-//! millions-long credential dictionary. Override via:
+//! Two independent per-IP buckets:
 //!
-//! * `PORTAL_AUTH_RATE_BURST` — burst size (requests)
-//! * `PORTAL_AUTH_RATE_PER_SECOND` — sustained rate (requests per second;
-//!   fractions allowed, e.g. `0.2` = one request every 5 s)
+//! * **Credential endpoints** (`/login`, `/register`) — the brute-force and
+//!   Argon2 surface. Default: a burst of 20, then 1 req/s sustained. Enough
+//!   for a LAN event behind one address to sign in, far too slow to walk a
+//!   credential dictionary. Override with `PORTAL_AUTH_LOGIN_RATE_BURST` /
+//!   `PORTAL_AUTH_LOGIN_RATE_PER_SECOND`.
+//! * **Everything else** (`/refresh`, `/logout*`, Steam sign-in) — default
+//!   burst 20, 5 req/s sustained. A browser full of tabs refreshing tokens
+//!   must not be throttled by someone hammering `/login` from the same
+//!   address. Override with `PORTAL_AUTH_RATE_BURST` /
+//!   `PORTAL_AUTH_RATE_PER_SECOND`.
+//!
+//! Rates are requests per second; fractions are allowed (`0.2` = one
+//! request every 5 s).
 //!
 //! Until 2026-12 the rate was handed to `tower_governor`'s `per_second`,
 //! which reads it as a replenish INTERVAL in seconds — the documented
@@ -47,21 +54,33 @@ use crate::state::AppState;
 use axum::Router;
 use axum::routing::{get, post};
 
+/// `/refresh`, `/logout*`, Steam sign-in.
 const DEFAULT_LIMIT: RateLimit = RateLimit {
     burst: 20,
     per_second: 5.0,
 };
 
-/// The rate-limited auth endpoints, without the limiter layer.
-fn auth_routes() -> Router<AppState> {
+/// `/login`, `/register`: the credential (brute-force, Argon2) surface.
+const DEFAULT_LOGIN_LIMIT: RateLimit = RateLimit {
+    burst: 20,
+    per_second: 1.0,
+};
+
+/// The credential endpoints, without the limiter layer.
+fn credential_routes() -> Router<AppState> {
     Router::new()
         .route("/register", post(auth::register))
         .route("/login", post(auth::login))
+}
+
+/// The other rate-limited auth endpoints, without the limiter layer.
+fn session_routes() -> Router<AppState> {
+    Router::new()
         .route("/refresh", post(auth::refresh))
         .route("/logout", post(auth::logout))
         .route("/logout-all", post(auth::logout_all))
-        // Steam OpenID sign-in shares the same per-IP limiter — the
-        // callback reaches the account store just like login does.
+        // Steam OpenID sign-in is limited like refresh: the callback is
+        // signed by Steam, so it is no password-guessing surface.
         .route("/steam/login", get(steam_auth::steam_login))
         .route("/steam/callback", get(steam_auth::steam_callback))
 }
@@ -74,12 +93,21 @@ pub fn routes() -> Router<AppState> {
              Only safe when a trusted proxy that overwrites those headers is the sole path to this listener."
         );
     }
-    limit_per_ip(
-        auth_routes(),
+    let credentials = limit_per_ip(
+        credential_routes(),
+        RateLimit::from_env(
+            "PORTAL_AUTH_LOGIN_RATE_BURST",
+            "PORTAL_AUTH_LOGIN_RATE_PER_SECOND",
+            DEFAULT_LOGIN_LIMIT,
+        ),
+    );
+    let sessions = limit_per_ip(
+        session_routes(),
         RateLimit::from_env(
             "PORTAL_AUTH_RATE_BURST",
             "PORTAL_AUTH_RATE_PER_SECOND",
             DEFAULT_LIMIT,
         ),
-    )
+    );
+    credentials.merge(sessions)
 }

@@ -26,6 +26,10 @@ use tower_governor::GovernorLayer;
 use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
+/// Longest replenish period (one day): rates below one request a day are
+/// treated as one a day.
+const MAX_REPLENISH_PERIOD_NANOS: u64 = 86_400 * 1_000_000_000;
+
 /// A per-IP token bucket: `burst` requests at once, refilled at
 /// `per_second` requests per second.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,14 +70,26 @@ impl RateLimit {
     }
 
     /// The interval after which one token is replenished — what governor's
-    /// builder actually takes. Never zero (governor rejects that).
+    /// builder actually takes.
+    ///
+    /// Clamped to `1 ns ..= MAX_REPLENISH_PERIOD` (one day, i.e. a rate
+    /// floor of one request a day), and further so that `burst * period`
+    /// still fits in `u64` nanoseconds: governor multiplies the two when it
+    /// builds the bucket and would overflow (panic in debug, wrap in
+    /// release) on a glacial rate with a large burst.
     #[must_use]
     pub fn replenish_period(&self) -> Duration {
+        let ceiling = MAX_REPLENISH_PERIOD_NANOS.min(u64::MAX / u64::from(self.burst.max(1)));
         let nanos = (1e9 / self.per_second).round();
-        // Clamp: >1e9 req/s rounds to 0; tiny rates would overflow u64.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let nanos = nanos.clamp(1.0, u64::MAX as f64) as u64;
-        Duration::from_nanos(nanos)
+        // >1e9 req/s rounds to 0; the float->int cast saturates (NaN -> 0),
+        // and the integer clamp puts it back in range.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let nanos = nanos.min(ceiling as f64) as u64;
+        Duration::from_nanos(nanos.clamp(1, ceiling))
     }
 }
 
@@ -176,6 +192,35 @@ mod tests {
             burst: 1,
             per_second: 1e-30,
         };
-        assert!(glacial.replenish_period() > Duration::from_secs(1));
+        assert_eq!(glacial.replenish_period(), Duration::from_secs(86_400));
+    }
+
+    /// governor multiplies burst by period in u64 nanoseconds: the product
+    /// must never overflow, whatever the configured values.
+    #[test]
+    fn burst_times_period_never_overflows() {
+        for burst in [1, 20, 300, 1_000_000, u32::MAX] {
+            for per_second in [1e-30, 1e-9, 1e-4, 0.2, 1.0, 1e12] {
+                let limit = RateLimit { burst, per_second };
+                let period = u64::try_from(limit.replenish_period().as_nanos()).unwrap();
+                assert!(period >= 1);
+                assert!(
+                    u64::from(burst).checked_mul(period).is_some(),
+                    "burst {burst} x period {period} ns overflows"
+                );
+                // And governor accepts it.
+                let config = tower_governor::governor::GovernorConfigBuilder::default()
+                    .period(limit.replenish_period())
+                    .burst_size(burst)
+                    .finish();
+                assert!(config.is_some(), "burst {burst}, rate {per_second}");
+            }
+        }
+        // A huge burst shortens the longest period rather than overflow.
+        let huge = RateLimit {
+            burst: u32::MAX,
+            per_second: 1e-30,
+        };
+        assert!(huge.replenish_period() < Duration::from_secs(86_400));
     }
 }

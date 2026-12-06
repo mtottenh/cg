@@ -36,6 +36,16 @@ pub struct Cs2DemoStats {
     /// Final scores keyed by team name (e.g., "team_Maxymimi" -> 13).
     pub final_score: HashMap<String, i32>,
 
+    /// How per-player `rounds_played` was derived (demo-stats schema 4+):
+    /// `"sampled"`, `"partial_fallback"` or `"fallback_map_total"`. Kept so
+    /// the stored `stats_json` records it; `None` for older JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds_played_source: Option<String>,
+
+    /// Rounds that fell back to crediting every player (schema 4+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds_played_fallback_rounds: Option<i32>,
+
     /// Aggregated player stats keyed by Steam ID (may be absent in some versions).
     #[serde(default)]
     pub player_summaries: HashMap<String, PlayerSummary>,
@@ -131,6 +141,11 @@ pub struct PlayerSummary {
     pub damage_dealt: i32,
     #[serde(default)]
     pub utility_damage: i32,
+    /// Live rounds this player took part in (demo-stats `schema_version` 4+).
+    /// `None` in older stats JSON, which only knows the map's round count —
+    /// see [`PlayerSummary::rounds_played_or`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds_played: Option<i32>,
     #[serde(default)]
     pub adr: f64,
     #[serde(default)]
@@ -160,6 +175,35 @@ pub struct PlayerSummary {
     /// Kills per weapon, keyed by weapon ID (as string).
     #[serde(default)]
     pub weapon_kills: HashMap<String, i32>,
+}
+
+impl PlayerSummary {
+    /// Rounds this player played: the per-player value when the stats JSON
+    /// carries it, else `map_rounds` (older JSON credited every player with
+    /// every round of the map).
+    #[must_use]
+    pub fn rounds_played_or(&self, map_rounds: i32) -> i32 {
+        self.rounds_played.unwrap_or(map_rounds)
+    }
+
+    /// Whether the stats JSON says this player played no live round (e.g.
+    /// present only in warmup). Such players get no stat facts and no lineup
+    /// slot. Always `false` for older JSON without per-player rounds.
+    #[must_use]
+    pub fn played_no_rounds(&self) -> bool {
+        self.rounds_played == Some(0)
+    }
+
+    /// ADR over the player's own rounds when known (`damage / rounds_played`,
+    /// 0 for 0 rounds); otherwise the `adr` the stats JSON carried.
+    #[must_use]
+    pub fn effective_adr(&self) -> f64 {
+        match self.rounds_played {
+            Some(n) if n > 0 => f64::from(self.damage_dealt) / f64::from(n),
+            Some(_) => 0.0,
+            None => self.adr,
+        }
+    }
 }
 
 /// Interaction between players (kills/assists).
@@ -440,6 +484,8 @@ mod tests {
             match_id: "test-match-123".to_string(),
             teams,
             final_score,
+            rounds_played_source: None,
+            rounds_played_fallback_rounds: None,
             player_summaries: HashMap::new(), // Test aggregation from rounds
             rounds: vec![RoundData {
                 round_number: 1,
@@ -510,6 +556,21 @@ mod tests {
         assert_eq!(dt.year(), 2024);
         assert_eq!(dt.month(), 9);
         assert_eq!(dt.day(), 14);
+    }
+
+    #[test]
+    fn rounds_played_marker_survives_reserialization() {
+        // The scanner re-serializes the typed struct as `raw_stats`; the v4
+        // source marker must survive into the stored stats_json.
+        let mut value = serde_json::to_value(create_test_stats()).unwrap();
+        assert!(value.get("rounds_played_source").is_none(), "absent for v3");
+        value["schema_version"] = 4.into();
+        value["rounds_played_source"] = "partial_fallback".into();
+        value["rounds_played_fallback_rounds"] = 2.into();
+        let stats: Cs2DemoStats = serde_json::from_value(value).unwrap();
+        let again = serde_json::to_value(&stats).unwrap();
+        assert_eq!(again["rounds_played_source"], "partial_fallback");
+        assert_eq!(again["rounds_played_fallback_rounds"], 2);
     }
 
     #[test]

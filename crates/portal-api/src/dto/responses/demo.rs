@@ -258,6 +258,9 @@ pub struct DemoPlayerStatsResponse {
     pub headshot_kills: i32,
     /// Headshot percentage.
     pub hs_percentage: f64,
+    /// Live rounds the player took part in; null when the demo's stats
+    /// predate per-player rounds.
+    pub rounds_played: Option<i32>,
     /// K/D ratio.
     pub kd_ratio: f64,
 }
@@ -272,6 +275,7 @@ impl From<DemoPlayerStats> for DemoPlayerStatsResponse {
             adr: stats.adr,
             headshot_kills: stats.headshot_kills,
             hs_percentage: stats.hs_percentage,
+            rounds_played: stats.rounds_played,
             kd_ratio: stats.kd_ratio(),
         }
     }

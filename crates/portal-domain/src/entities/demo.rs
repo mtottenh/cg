@@ -164,12 +164,26 @@ pub struct DemoPlayerStats {
     pub deaths: i32,
     pub assists: i32,
     pub damage: i32,
+    /// Damage per round over the player's own rounds when `rounds_played` is
+    /// known, otherwise over the map's rounds (older stats JSON).
     pub adr: f64,
     pub headshot_kills: i32,
     pub hs_percentage: f64,
+    /// Live rounds the player took part in. `None` when the stats JSON
+    /// predates per-player rounds (every player was credited with every
+    /// round); `Some(0)` means the demo shows them in no live round.
+    #[serde(default)]
+    pub rounds_played: Option<i32>,
 }
 
 impl DemoPlayerStats {
+    /// Whether the demo shows this player in no live round (warmup only, or
+    /// joined and left between rounds). Unknown (`None`) is not "none".
+    #[must_use]
+    pub const fn played_no_rounds(&self) -> bool {
+        matches!(self.rounds_played, Some(0))
+    }
+
     /// Calculate K/D ratio.
     #[must_use]
     pub fn kd_ratio(&self) -> f64 {

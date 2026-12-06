@@ -26,19 +26,25 @@ pub fn convert_stats(stats: &Cs2DemoStats) -> SubmitStatsRequest {
         .into_iter()
         .map(|p| {
             let team_name = p.team.as_ref().map(|t| t.team_name.clone());
+            let mut stats = serde_json::json!({
+                "kills": p.kills,
+                "deaths": p.deaths,
+                "assists": p.assists,
+                "damage": p.damage_dealt,
+                "adr": p.effective_adr(),
+                "headshot_kills": p.headshot_kills,
+                "hs_percentage": p.hs_percentage,
+            });
+            // Per-player rounds (demo-stats schema 4+). Absent for older
+            // stats JSON, where the portal falls back to the map's rounds.
+            if let Some(rounds_played) = p.rounds_played {
+                stats["rounds_played"] = serde_json::json!(rounds_played);
+            }
             SubmitPlayerEntry {
                 steam_id: p.player_id.to_string(),
-                player_name: p.player_name.clone(),
+                player_name: p.player_name,
                 team_name,
-                stats: serde_json::json!({
-                    "kills": p.kills,
-                    "deaths": p.deaths,
-                    "assists": p.assists,
-                    "damage": p.damage_dealt,
-                    "adr": p.adr,
-                    "headshot_kills": p.headshot_kills,
-                    "hs_percentage": p.hs_percentage,
-                }),
+                stats,
             }
         })
         .collect();

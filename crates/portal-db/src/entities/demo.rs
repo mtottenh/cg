@@ -137,6 +137,7 @@ pub struct DemoPlayerRow {
     pub adr: f64,
     pub headshot_kills: i32,
     pub hs_percentage: f64,
+    pub rounds_played: Option<i32>,
 
     pub created_at: DateTime<Utc>,
 }
@@ -155,4 +156,5 @@ pub struct NewDemoPlayer {
     pub adr: f64,
     pub headshot_kills: i32,
     pub hs_percentage: f64,
+    pub rounds_played: Option<i32>,
 }

@@ -178,6 +178,55 @@ async fn test_linking_a_demo_builds_its_lineup_without_lineup_required() {
     );
 }
 
+/// The 2026-11-28 Jiffz case: a player the demo shows in no live round
+/// (`rounds_played = 0`, warmup only) gets no lineup slot for that map; a
+/// player whose rounds are unknown (older stats JSON, NULL) still does.
+#[tokio::test]
+async fn test_warmup_only_player_is_left_out_of_the_lineup() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (_tid, mid, _, _) = create_tournament_with_matches(&app, "demo-lineup-warmup").await;
+    let (reg1, reg2) = sides(&app, &mid).await;
+    let p1 = registration_player(&app, &reg1).await;
+    let p2 = registration_player(&app, &reg2).await;
+    let demo = parsed_demo(&app, "dl_warmup_only.dem", p1, p2).await;
+    // p2 was only in warmup; p1's row keeps rounds_played NULL (legacy).
+    sqlx::query("UPDATE demo_players SET rounds_played = 0 WHERE demo_id = $1 AND player_id = $2")
+        .bind(demo)
+        .bind(p2)
+        .execute(app.pool())
+        .await
+        .unwrap();
+
+    state
+        .demo_service
+        .link_to_match(
+            portal_core::DemoId::from(demo),
+            mid.parse().unwrap(),
+            Some(2),
+            portal_core::DemoLinkType::Manual,
+            None,
+        )
+        .await
+        .expect("link");
+
+    let reg1u = Uuid::parse_str(&reg1).unwrap();
+    assert_eq!(
+        demo_rows(&app, &mid).await,
+        vec![(reg1u, p1, Some(2))],
+        "only the player who played a round is in the map-2 lineup"
+    );
+
+    // The admin rebuild applies the same rule.
+    let (maps, players) = state
+        .demo_service
+        .rebuild_match_lineups(mid.parse().unwrap())
+        .await
+        .expect("rebuild");
+    assert_eq!((maps, players), (1, 1));
+    assert_eq!(demo_rows(&app, &mid).await, vec![(reg1u, p1, Some(2))]);
+}
+
 #[tokio::test]
 async fn test_parsing_an_already_linked_demo_builds_its_lineup() {
     let app = TestApp::new().await;
@@ -217,6 +266,7 @@ async fn test_parsing_an_already_linked_demo_builds_its_lineup() {
         adr: 90.0,
         headshot_kills: 4,
         hs_percentage: 40.0,
+        rounds_played: None,
     };
     state
         .demo_service

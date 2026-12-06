@@ -2125,14 +2125,30 @@ async fn authorize_demo_read(
 }
 
 /// Extract typed CS2 player stats from a game-specific JSON blob.
+///
+/// When the blob carries the player's own `rounds_played` (demo-stats schema
+/// 4+), ADR is recomputed as `damage / rounds_played` (0 for 0 rounds) rather
+/// than trusting the submitted `adr`; without it the submitted `adr` (over
+/// the map's rounds) is kept.
 pub fn extract_cs2_player_stats(stats_json: &serde_json::Value) -> DemoPlayerStats {
+    let damage = stats_json["damage"].as_i64().unwrap_or(0) as i32;
+    let rounds_played = stats_json["rounds_played"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n >= 0);
+    let adr = match rounds_played {
+        Some(n) if n > 0 => f64::from(damage) / f64::from(n),
+        Some(_) => 0.0,
+        None => stats_json["adr"].as_f64().unwrap_or(0.0),
+    };
     DemoPlayerStats {
         kills: stats_json["kills"].as_i64().unwrap_or(0) as i32,
         deaths: stats_json["deaths"].as_i64().unwrap_or(0) as i32,
         assists: stats_json["assists"].as_i64().unwrap_or(0) as i32,
-        damage: stats_json["damage"].as_i64().unwrap_or(0) as i32,
-        adr: stats_json["adr"].as_f64().unwrap_or(0.0),
+        damage,
+        adr,
         headshot_kills: stats_json["headshot_kills"].as_i64().unwrap_or(0) as i32,
         hs_percentage: stats_json["hs_percentage"].as_f64().unwrap_or(0.0),
+        rounds_played,
     }
 }

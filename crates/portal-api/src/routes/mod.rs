@@ -14,6 +14,7 @@ pub mod matches;
 pub mod notifications;
 pub mod players;
 pub mod pugs;
+pub mod rate_limit;
 pub mod tournaments;
 pub mod users;
 pub mod veto_delegates;

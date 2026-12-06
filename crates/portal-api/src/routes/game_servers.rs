@@ -5,54 +5,53 @@
 //! machine-facing endpoints authenticated by enrollment tokens / client
 //! certificates, excluded from the public OpenAPI spec.
 
+use super::rate_limit::{RateLimit, limit_per_ip};
 use crate::handlers::game_servers::{
     admin, agent, console, match_server, matchzy, substitutions, updates,
 };
 use crate::state::AppState;
 use axum::Router;
 use axum::routing::{get, post};
-use std::sync::Arc;
-use tower_governor::GovernorLayer;
-use tower_governor::governor::GovernorConfigBuilder;
-use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
-/// Rate-limit the machine-facing endpoints (§6.2 — includes the
-/// unauthenticated `/enroll`). Same env-driven shape as `routes/auth.rs`.
-fn agent_rate_limited(routes: Router<AppState>) -> Router<AppState> {
-    let burst: u32 = std::env::var("PORTAL_GAMESERVER_RATE_BURST")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
-    let per_second: u64 = std::env::var("PORTAL_GAMESERVER_RATE_PER_SECOND")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10)
-        .max(1);
-    let trust_forwarded = std::env::var("PORTAL_TRUST_FORWARDED_FOR")
-        .is_ok_and(|v| matches!(v.as_str(), "true" | "1" | "yes"));
+/// Limit for the UNAUTHENTICATED agent endpoint (`/enroll`, §6.2): a strict
+/// per-IP bucket against enrollment-token guessing.
+///
+/// * `PORTAL_GAMESERVER_RATE_BURST` — bucket size (default 30)
+/// * `PORTAL_GAMESERVER_RATE_PER_SECOND` — sustained requests per second
+///   (default 10; fractions allowed, e.g. `0.2` = one every 5 s)
+///
+/// Before 2026-12 these two variables governed EVERY `/gameserver` route and
+/// `PER_SECOND` was (mis)read by `tower_governor` as a replenish interval in
+/// seconds, so the default meant one request per 10 s. The names are kept;
+/// the value is now a true rate. The production stopgap
+/// (`PER_SECOND=1`, `BURST=300`) therefore still means 1 req/s with a burst
+/// of 300 — it happens to read the same under both interpretations — and now
+/// only applies to `/enroll`.
+const ENROLL_DEFAULT: RateLimit = RateLimit {
+    burst: 30,
+    per_second: 10.0,
+};
 
-    if trust_forwarded {
-        let config = GovernorConfigBuilder::default()
-            .per_second(per_second)
-            .burst_size(burst)
-            .key_extractor(SmartIpKeyExtractor)
-            .finish()
-            .expect("valid governor config");
-        routes.layer(GovernorLayer {
-            config: Arc::new(config),
-        })
-    } else {
-        let config = GovernorConfigBuilder::default()
-            .per_second(per_second)
-            .burst_size(burst)
-            .key_extractor(PeerIpKeyExtractor)
-            .finish()
-            .expect("valid governor config");
-        routes.layer(GovernorLayer {
-            config: Arc::new(config),
-        })
-    }
-}
+/// Flood guard for the token/certificate-authenticated machine endpoints:
+/// the MatchZy webhooks (`/events`, `/backups`, `/match-config`, `/demos`)
+/// and the agent channel (`/agent/ws`, `/renew`).
+///
+/// Sized so real match traffic can never reach it. One CS2 server peaks at
+/// the end of a round / map: up to 10 `player_death` plus `round_end`,
+/// bomb events, a round backup, and at map end `map_result`, `series_end`
+/// and the demo upload — call it 40 requests within a second or two, then
+/// about one per second on average. Several servers can share one host IP,
+/// so the defaults allow 25 such servers bursting at once (burst 1000) and
+/// 200 req/s sustained. The requests are authenticated per reservation (or
+/// per server) by the handlers; this only bounds what one IP can make the
+/// API do before that check.
+///
+/// * `PORTAL_GAMESERVER_MATCH_RATE_BURST` — bucket size (default 1000)
+/// * `PORTAL_GAMESERVER_MATCH_RATE_PER_SECOND` — sustained req/s (default 200)
+const MATCH_TRAFFIC_DEFAULT: RateLimit = RateLimit {
+    burst: 1000,
+    per_second: 200.0,
+};
 
 /// Admin registry routes (mounted at `/admin/game-servers`).
 pub fn admin_routes() -> Router<AppState> {
@@ -109,12 +108,29 @@ pub fn admin_routes() -> Router<AppState> {
 
 /// Agent-facing routes (mounted at `/gameserver`).
 pub fn agent_routes() -> Router<AppState> {
-    agent_rate_limited(agent_routes_inner())
+    let enroll = limit_per_ip(
+        Router::new().route("/enroll", post(agent::enroll)),
+        RateLimit::from_env(
+            "PORTAL_GAMESERVER_RATE_BURST",
+            "PORTAL_GAMESERVER_RATE_PER_SECOND",
+            ENROLL_DEFAULT,
+        ),
+    );
+    let authenticated = limit_per_ip(
+        authenticated_agent_routes(),
+        RateLimit::from_env(
+            "PORTAL_GAMESERVER_MATCH_RATE_BURST",
+            "PORTAL_GAMESERVER_MATCH_RATE_PER_SECOND",
+            MATCH_TRAFFIC_DEFAULT,
+        ),
+    );
+    enroll.merge(authenticated)
 }
 
-fn agent_routes_inner() -> Router<AppState> {
+/// Every `/gameserver` route except `/enroll`: each authenticates the
+/// caller (mTLS serial or per-reservation / per-server bearer token).
+fn authenticated_agent_routes() -> Router<AppState> {
     Router::new()
-        .route("/enroll", post(agent::enroll))
         .route("/renew", post(agent::renew))
         .route("/agent/ws", get(agent::ws_upgrade))
         .route("/match-config/{matchzy_id}", get(matchzy::get_match_config))

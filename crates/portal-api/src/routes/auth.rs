@@ -28,36 +28,29 @@
 //!
 //! # Tuning
 //!
-//! Defaults: 20 req/s burst, 5 req/s sustained. Generous enough that
-//! integration tests (which hammer login/register) don't trip the limiter,
-//! tight enough that a single IP can't spam a millions-long credential
-//! dictionary. Override via:
+//! Defaults: a burst of 20 requests, 5 req/s sustained. Generous enough that
+//! integration tests (which hammer login/register) and a LAN event behind one
+//! address don't trip the limiter, tight enough that a single IP can't spam a
+//! millions-long credential dictionary. Override via:
 //!
 //! * `PORTAL_AUTH_RATE_BURST` — burst size (requests)
-//! * `PORTAL_AUTH_RATE_PER_SECOND` — sustained rate (requests per second)
+//! * `PORTAL_AUTH_RATE_PER_SECOND` — sustained rate (requests per second;
+//!   fractions allowed, e.g. `0.2` = one request every 5 s)
+//!
+//! Until 2026-12 the rate was handed to `tower_governor`'s `per_second`,
+//! which reads it as a replenish INTERVAL in seconds — the documented
+//! "5 req/s" was really one request every 5 s. See `routes/rate_limit.rs`.
 
+use super::rate_limit::{RateLimit, limit_per_ip, trust_forwarded_for};
 use crate::handlers::{auth, steam_auth};
 use crate::state::AppState;
 use axum::Router;
 use axum::routing::{get, post};
-use std::sync::Arc;
-use tower_governor::GovernorLayer;
-use tower_governor::governor::GovernorConfigBuilder;
-use tower_governor::key_extractor::{PeerIpKeyExtractor, SmartIpKeyExtractor};
 
-const DEFAULT_BURST: u32 = 20;
-const DEFAULT_PER_SECOND: u64 = 5;
-
-/// Whether to key the rate limiter on forwarded headers instead of the TCP
-/// peer address. Off unless explicitly enabled — see the module docs.
-fn trust_forwarded_for() -> bool {
-    std::env::var("PORTAL_TRUST_FORWARDED_FOR")
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            v == "true" || v == "1" || v == "yes"
-        })
-        .unwrap_or(false)
-}
+const DEFAULT_LIMIT: RateLimit = RateLimit {
+    burst: 20,
+    per_second: 5.0,
+};
 
 /// The rate-limited auth endpoints, without the limiter layer.
 fn auth_routes() -> Router<AppState> {
@@ -75,42 +68,18 @@ fn auth_routes() -> Router<AppState> {
 
 /// Auth routes.
 pub fn routes() -> Router<AppState> {
-    let burst = std::env::var("PORTAL_AUTH_RATE_BURST")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_BURST);
-    let per_second = std::env::var("PORTAL_AUTH_RATE_PER_SECOND")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_PER_SECOND)
-        // per_second = 0 would deadlock the bucket; clamp up to 1.
-        .max(1);
-
-    // The two extractors are distinct types, so the governor layer has to be
-    // built (and applied) inside each arm rather than swapped in as a value.
     if trust_forwarded_for() {
         tracing::warn!(
             "PORTAL_TRUST_FORWARDED_FOR is set — auth rate limiting keys on X-Forwarded-For/X-Real-IP. \
              Only safe when a trusted proxy that overwrites those headers is the sole path to this listener."
         );
-        let config = GovernorConfigBuilder::default()
-            .per_second(per_second)
-            .burst_size(burst)
-            .key_extractor(SmartIpKeyExtractor)
-            .finish()
-            .expect("valid governor config: burst>=1, per_second>=1");
-        auth_routes().layer(GovernorLayer {
-            config: Arc::new(config),
-        })
-    } else {
-        let config = GovernorConfigBuilder::default()
-            .per_second(per_second)
-            .burst_size(burst)
-            .key_extractor(PeerIpKeyExtractor)
-            .finish()
-            .expect("valid governor config: burst>=1, per_second>=1");
-        auth_routes().layer(GovernorLayer {
-            config: Arc::new(config),
-        })
     }
+    limit_per_ip(
+        auth_routes(),
+        RateLimit::from_env(
+            "PORTAL_AUTH_RATE_BURST",
+            "PORTAL_AUTH_RATE_PER_SECOND",
+            DEFAULT_LIMIT,
+        ),
+    )
 }

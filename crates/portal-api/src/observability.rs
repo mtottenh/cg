@@ -54,6 +54,11 @@ pub async fn track_http(req: Request, next: Next) -> Response {
         metrics::counter!("portal_api_rate_limited_total", "route_class" => route.clone())
             .increment(1);
         record_auth_failure("rate-limited");
+        // A throttled game-server webhook is lost data (MatchZy never
+        // retries), so say so in the log, not just the counter.
+        if route.contains("/gameserver/") {
+            tracing::warn!(route = %route, "game-server request rate-limited (429)");
+        }
     }
     let labels = [
         ("route", route),

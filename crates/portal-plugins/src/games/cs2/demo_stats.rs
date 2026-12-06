@@ -131,6 +131,11 @@ pub struct PlayerSummary {
     pub damage_dealt: i32,
     #[serde(default)]
     pub utility_damage: i32,
+    /// Live rounds this player took part in (demo-stats `schema_version` 4+).
+    /// `None` in older stats JSON, which only knows the map's round count —
+    /// see [`PlayerSummary::rounds_played_or`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds_played: Option<i32>,
     #[serde(default)]
     pub adr: f64,
     #[serde(default)]
@@ -160,6 +165,35 @@ pub struct PlayerSummary {
     /// Kills per weapon, keyed by weapon ID (as string).
     #[serde(default)]
     pub weapon_kills: HashMap<String, i32>,
+}
+
+impl PlayerSummary {
+    /// Rounds this player played: the per-player value when the stats JSON
+    /// carries it, else `map_rounds` (older JSON credited every player with
+    /// every round of the map).
+    #[must_use]
+    pub fn rounds_played_or(&self, map_rounds: i32) -> i32 {
+        self.rounds_played.unwrap_or(map_rounds)
+    }
+
+    /// Whether the stats JSON says this player played no live round (e.g.
+    /// present only in warmup). Such players get no stat facts and no lineup
+    /// slot. Always `false` for older JSON without per-player rounds.
+    #[must_use]
+    pub fn played_no_rounds(&self) -> bool {
+        self.rounds_played == Some(0)
+    }
+
+    /// ADR over the player's own rounds when known (`damage / rounds_played`,
+    /// 0 for 0 rounds); otherwise the `adr` the stats JSON carried.
+    #[must_use]
+    pub fn effective_adr(&self) -> f64 {
+        match self.rounds_played {
+            Some(n) if n > 0 => f64::from(self.damage_dealt) / f64::from(n),
+            Some(_) => 0.0,
+            None => self.adr,
+        }
+    }
 }
 
 /// Interaction between players (kills/assists).

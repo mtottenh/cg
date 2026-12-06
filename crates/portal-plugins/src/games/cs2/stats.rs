@@ -204,8 +204,9 @@ fn normalize_weapon_key(raw: &str) -> Option<String> {
 /// Every scalar in the catalog is emitted for every player, **including
 /// zeros**: zero rows make AVG-style aggregations correct (a player who never
 /// defused still weighs into an average) and let qualifiers count
-/// participation. `rounds_played` (the demo's round count) is also emitted per
-/// player for per-round qualifiers, plus one `kills.weapon.{name}` fact per
+/// participation. `rounds_played` (the player's own live rounds when the stats
+/// JSON carries them, else the demo's round count) is also emitted per player
+/// for per-round qualifiers and ADR weighting, plus one `kills.weapon.{name}` fact per
 /// weapon that appears in the player's data (open set).
 ///
 /// `adr` and `hs_percentage` are per-demo ratios; the aggregation layer is
@@ -221,7 +222,7 @@ pub fn extract_facts(stats_json: &Value) -> Vec<StatFact> {
         }
     };
 
-    let rounds_played = stats.rounds.len() as f64;
+    let map_rounds = stats.total_rounds();
     let mut facts = Vec::new();
 
     for steam_id in stats.all_steam_ids() {
@@ -230,6 +231,15 @@ pub fn extract_facts(stats_json: &Value) -> Vec<StatFact> {
         let Some(summary) = stats.get_player(&steam_id) else {
             continue;
         };
+        // A player the demo shows in no live round (warmup only) gets no
+        // facts at all: a zero `rounds_played` row would still count them as
+        // having played the map.
+        if summary.played_no_rounds() {
+            continue;
+        }
+        // Per-player rounds when the stats JSON has them (demo-stats schema
+        // 4+); older JSON only knows the map total.
+        let rounds_played = f64::from(summary.rounds_played_or(map_rounds));
 
         let mut push = |stat_key: String, value: f64| {
             facts.push(StatFact {
@@ -253,7 +263,7 @@ pub fn extract_facts(stats_json: &Value) -> Vec<StatFact> {
             ("utility_damage", f64::from(summary.utility_damage)),
             ("bomb_plants", f64::from(summary.bomb_plants)),
             ("bomb_defuses", f64::from(summary.bomb_defuses)),
-            ("adr", summary.adr),
+            ("adr", summary.effective_adr()),
             ("hs_percentage", summary.hs_percentage),
             ("rounds_played", rounds_played),
         ];
@@ -429,6 +439,59 @@ mod tests {
         // Ratios pass through per-demo values.
         assert_eq!(fact_value(&facts, p1, "adr"), Some(105.0));
         assert_eq!(fact_value(&facts, p1, "hs_percentage"), Some(45.0));
+    }
+
+    /// Mirrors map 2 (de_anubis, 13-4) of the 2026-11-28 Ultimate Crew vs
+    /// Cloud 7 match, where Jiffz was only in warmup: demo-stats schema 4
+    /// output carries per-player `rounds_played`.
+    #[test]
+    fn per_player_rounds_played_drive_facts() {
+        let jiffz = "76561198000000011";
+        let joiner = "76561198000000012";
+        let regular = "76561198000000013";
+        let rounds: Vec<Value> = (1..=17).map(minimal_round).collect();
+        let stats_json = json!({
+            "schema_version": 4,
+            "map": "de_anubis",
+            "match_date": "2026-11-28T22:22:54Z",
+            "demo_file": "2026-11-28_22-22-54_3_de_anubis_Ultimate_Crew_Reloaded_vs_Cloud_7.dem",
+            "match_id": "m-anubis",
+            "teams": {
+                "team_A": { "team_id": 1, "team_name": "team_A", "team_side": "CT" },
+                "team_B": { "team_id": 2, "team_name": "team_B", "team_side": "T" }
+            },
+            "final_score": { "team_A": 13, "team_B": 4 },
+            "rounds": rounds,
+            "player_summaries": {
+                // A warmup-only player (an "emit and mark" producer; the
+                // demo-stats service itself omits them).
+                jiffz: {
+                    "player_id": 76_561_198_000_000_011_u64, "player_name": "Jiffz",
+                    "rounds_played": 0, "damage_dealt": 0, "adr": 0.0
+                },
+                // Joined for 9 of the 17 rounds; the summary's stale `adr`
+                // (over 17 rounds) is ignored in favour of damage / rounds.
+                joiner: {
+                    "player_id": 76_561_198_000_000_012_u64, "player_name": "Sub",
+                    "rounds_played": 9, "damage_dealt": 540, "adr": 31.76
+                },
+                regular: {
+                    "player_id": 76_561_198_000_000_013_u64, "player_name": "Reg",
+                    "rounds_played": 17, "damage_dealt": 1700, "adr": 100.0
+                }
+            }
+        });
+
+        let facts = extract_facts(&stats_json);
+
+        // No facts at all for the warmup-only player: no rounds weighting,
+        // no participation row.
+        assert!(facts.iter().all(|f| f.steam_id != jiffz), "{facts:?}");
+
+        assert_eq!(fact_value(&facts, joiner, "rounds_played"), Some(9.0));
+        assert_eq!(fact_value(&facts, joiner, "adr"), Some(60.0));
+        assert_eq!(fact_value(&facts, regular, "rounds_played"), Some(17.0));
+        assert_eq!(fact_value(&facts, regular, "adr"), Some(100.0));
     }
 
     #[test]

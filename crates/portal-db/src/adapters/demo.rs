@@ -881,15 +881,17 @@ impl DemoPlayerRepository for PgDemoPlayerRepository {
                 adr: player.stats.adr,
                 headshot_kills: player.stats.headshot_kills,
                 hs_percentage: player.stats.hs_percentage,
+                rounds_played: player.stats.rounds_played,
             };
 
             let row = sqlx::query_as::<_, DemoPlayerRow>(
                 r"
                 INSERT INTO demo_players (
                     demo_id, steam_id, player_name, team_name,
-                    kills, deaths, assists, damage, adr, headshot_kills, hs_percentage
+                    kills, deaths, assists, damage, adr, headshot_kills, hs_percentage,
+                    rounds_played
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                 ON CONFLICT (demo_id, steam_id) DO UPDATE SET
                     player_name = EXCLUDED.player_name,
                     team_name = EXCLUDED.team_name,
@@ -899,7 +901,8 @@ impl DemoPlayerRepository for PgDemoPlayerRepository {
                     damage = EXCLUDED.damage,
                     adr = EXCLUDED.adr,
                     headshot_kills = EXCLUDED.headshot_kills,
-                    hs_percentage = EXCLUDED.hs_percentage
+                    hs_percentage = EXCLUDED.hs_percentage,
+                    rounds_played = EXCLUDED.rounds_played
                 RETURNING *
                 ",
             )
@@ -914,6 +917,7 @@ impl DemoPlayerRepository for PgDemoPlayerRepository {
             .bind(new_player.adr)
             .bind(new_player.headshot_kills)
             .bind(new_player.hs_percentage)
+            .bind(new_player.rounds_played)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| DomainError::internal(format!("Failed to create demo player: {e}")))?;
@@ -1063,6 +1067,7 @@ fn player_row_to_domain(row: DemoPlayerRow) -> DemoPlayer {
             adr: row.adr,
             headshot_kills: row.headshot_kills,
             hs_percentage: row.hs_percentage,
+            rounds_played: row.rounds_played,
         },
         created_at: row.created_at,
     }

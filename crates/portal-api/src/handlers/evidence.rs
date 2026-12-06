@@ -1484,15 +1484,18 @@ pub async fn get_demo_stats(
     let players: Vec<DemoPlayerStatsResponse> = stats
         .all_player_summaries()
         .into_iter()
-        .map(|p| DemoPlayerStatsResponse {
-            steam_id: p.player_id.to_string(),
-            name: p.player_name,
-            team: p.team.map(|t| t.team_name).unwrap_or_default(),
-            kills: p.kills,
-            deaths: p.deaths,
-            assists: p.assists,
-            damage: p.damage_dealt,
-            adr: p.adr,
+        .map(|p| {
+            let adr = p.effective_adr();
+            DemoPlayerStatsResponse {
+                steam_id: p.player_id.to_string(),
+                name: p.player_name,
+                team: p.team.map(|t| t.team_name).unwrap_or_default(),
+                kills: p.kills,
+                deaths: p.deaths,
+                assists: p.assists,
+                damage: p.damage_dealt,
+                adr,
+            }
         })
         .collect();
 

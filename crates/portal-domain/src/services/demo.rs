@@ -143,8 +143,12 @@ where
                 return 0;
             }
         };
+        // A player the demo shows in no live round (warmup only) did not play
+        // the map, so gets no lineup slot. Unknown rounds (older stats JSON)
+        // keep the player.
         let resolved: Vec<DemoResolvedPlayer> = players
             .into_iter()
+            .filter(|p| !p.stats.played_no_rounds())
             .filter_map(|p| {
                 p.player_id.map(|player_id| DemoResolvedPlayer {
                     player_id,

@@ -32,11 +32,27 @@ use crate::traits::{EvidencePlugin, GamePlugin, MapInfo, RankTier, SideOption, T
 use crate::types::{
     DemoMetadata, DiscoveredEvidence, DisplayStat, EvidenceStorage, EvidenceType,
     EvidenceValidation, ExtractedResult, GameResult, MapPickBanFormat, MapVetoAction, MatchContext,
-    MatchData, MatchFormat, MatchmakingCriteria, PlayerStatsContext, TournamentFormatId,
-    VetoActionType,
+    MatchData, MatchFormat, MatchPlayerData, MatchmakingCriteria, PlayerStatsContext,
+    TournamentFormatId, VetoActionType,
 };
 use chrono::Utc;
 use portal_core::types::veto::{SideSelectionMode, VetoFormatConfig};
+
+/// Rounds of the map a player was credited with when the demo has no
+/// per-player count: both teams' rounds won, i.e. every round of the map.
+fn map_rounds(match_data: &MatchData, player_data: &MatchPlayerData) -> i64 {
+    let rounds_of = |own: bool| {
+        i64::from(
+            match_data
+                .teams
+                .iter()
+                .find(|t| (t.team_id == player_data.team_id) == own)
+                .and_then(|t| t.rounds_won)
+                .unwrap_or(0),
+        )
+    };
+    rounds_of(true) + rounds_of(false)
+}
 
 /// Counter-Strike 2 game plugin.
 #[derive(Debug, Clone, Default)]
@@ -336,22 +352,14 @@ impl GamePlugin for Cs2Plugin {
         add_stat(&mut stats, "flash_assists", game_stats);
         add_stat(&mut stats, "utility_damage", game_stats);
 
-        // Update rounds played
+        // Update rounds played: the player's own rounds when the demo knows
+        // them (demo-stats schema 4+), else every round of the map.
         let current_rounds = stats["rounds_played"].as_i64().unwrap_or(0);
-        let match_team = match_data
-            .teams
-            .iter()
-            .find(|t| t.team_id == player_data.team_id);
-        let match_rounds = i64::from(match_team.and_then(|t| t.rounds_won).unwrap_or(0));
-        let enemy_rounds = i64::from(
-            match_data
-                .teams
-                .iter()
-                .find(|t| t.team_id != player_data.team_id)
-                .and_then(|t| t.rounds_won)
-                .unwrap_or(0),
-        );
-        stats["rounds_played"] = json!(current_rounds + match_rounds + enemy_rounds);
+        if let Some(own_rounds) = game_stats["rounds_played"].as_i64() {
+            stats["rounds_played"] = json!(current_rounds + own_rounds);
+        } else {
+            stats["rounds_played"] = json!(current_rounds + map_rounds(match_data, player_data));
+        }
 
         // Update match count
         let current_matches = stats["matches_played"].as_i64().unwrap_or(0);
@@ -527,7 +535,7 @@ impl GamePlugin for Cs2Plugin {
         demo: &crate::types::DemoData,
     ) -> Result<MatchData, StatsError> {
         use crate::traits::resolve_demo_team_id;
-        use crate::types::{MatchPlayerData, MatchTeamData};
+        use crate::types::MatchTeamData;
 
         let winner_team_id = match demo.team1_score.cmp(&demo.team2_score) {
             std::cmp::Ordering::Greater => Some(1u32),
@@ -556,13 +564,19 @@ impl GamePlugin for Cs2Plugin {
             .filter_map(|dp| {
                 let player_id = dp.player_id?;
                 let team_id = resolve_demo_team_id(dp, &demo.team1_name, &demo.team2_name)?;
+                // The demo shows this player in no live round (warmup only):
+                // they did not play the map, so it is not a match played.
+                let rounds_played = dp.stats.get("rounds_played").and_then(Value::as_i64);
+                if rounds_played == Some(0) {
+                    return None;
+                }
 
                 // CS2-specific: remap raw demo stat keys to the keys that
                 // calculate_player_stats expects. The raw stats from demo parsing
                 // use "headshot_kills" and "damage", but the CS2 stats schema
                 // expects "headshots" and "total_damage".
                 let raw = &dp.stats;
-                let game_stats = json!({
+                let mut game_stats = json!({
                     "kills": raw.get("kills").and_then(Value::as_i64).unwrap_or(0),
                     "deaths": raw.get("deaths").and_then(Value::as_i64).unwrap_or(0),
                     "assists": raw.get("assists").and_then(Value::as_i64).unwrap_or(0),
@@ -576,6 +590,11 @@ impl GamePlugin for Cs2Plugin {
                     "flash_assists": raw.get("flash_assists").and_then(Value::as_i64).unwrap_or(0),
                     "utility_damage": raw.get("utility_damage").and_then(Value::as_i64).unwrap_or(0),
                 });
+                // Per-player rounds (demo-stats schema 4+); absent means
+                // "every round of the map" (see calculate_player_stats).
+                if let Some(rounds_played) = rounds_played {
+                    game_stats["rounds_played"] = json!(rounds_played);
+                }
 
                 Some(MatchPlayerData {
                     player_id,
@@ -1543,6 +1562,66 @@ mod tests {
 
         // Unparseable JSON extracts to no facts rather than erroring.
         assert!(tournament.extract_stat_facts(&json!({})).is_empty());
+    }
+
+    /// Map 2 of the 2026-11-28 Ultimate Crew vs Cloud 7 match: 17 rounds,
+    /// with a warmup-only player (`rounds_played: 0`) and a mid-map joiner.
+    fn demo_with_rounds(players: &[(Uuid, Option<i64>, i64)]) -> crate::types::DemoData {
+        crate::types::DemoData {
+            match_id: Uuid::nil(),
+            game_id: "cs2".to_string(),
+            map_name: "de_anubis".to_string(),
+            duration_seconds: 0,
+            team1_name: "TeamA".to_string(),
+            team2_name: "TeamB".to_string(),
+            team1_score: 13,
+            team2_score: 4,
+            players: players
+                .iter()
+                .map(|(id, rounds, damage)| crate::types::DemoPlayerData {
+                    player_id: Some(*id),
+                    player_name: id.to_string(),
+                    team_name: Some("TeamA".to_string()),
+                    stats: json!({ "damage": damage, "rounds_played": rounds }),
+                })
+                .collect(),
+            raw_stats: json!({}),
+        }
+    }
+
+    #[test]
+    fn legacy_profile_stats_use_per_player_rounds() {
+        let plugin = Cs2Plugin::new();
+        let warmup_only = Uuid::from_u128(1);
+        let joiner = Uuid::from_u128(2);
+        let legacy = Uuid::from_u128(3);
+        let data = plugin
+            .build_match_data_from_demo(&demo_with_rounds(&[
+                (warmup_only, Some(0), 0),
+                (joiner, Some(9), 540),
+                (legacy, None, 1500),
+            ]))
+            .unwrap();
+
+        // The warmup-only player did not play the map: no match played.
+        assert!(data.players.iter().all(|p| p.player_id != warmup_only));
+        assert!(
+            plugin
+                .calculate_player_stats(&data, warmup_only, &Value::Null)
+                .is_err()
+        );
+
+        let joined = plugin
+            .calculate_player_stats(&data, joiner, &Value::Null)
+            .unwrap();
+        assert_eq!(joined["rounds_played"], 9);
+        assert_eq!(joined["matches_played"], 1);
+
+        // Older stats without per-player rounds: every round of the map.
+        let old = plugin
+            .calculate_player_stats(&data, legacy, &Value::Null)
+            .unwrap();
+        assert_eq!(old["rounds_played"], 17);
     }
 
     #[test]

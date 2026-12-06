@@ -544,6 +544,95 @@ async fn test_tournament_stats_leaderboard() {
     assert_eq!(rows[0]["player_id"], fixture.p1_player_id.to_string());
 }
 
+/// Give a `core_stats_body` player their own `rounds_played` (demo-stats
+/// schema 4), in both the raw stats summary and the submitted player stats
+/// (which also gain `damage`, so `demo_players.adr` is computed from it).
+fn set_rounds_played(body: &mut Value, steam_id: &str, damage: i64, rounds_played: i64) {
+    body["raw_stats"]["schema_version"] = json!(4);
+    body["raw_stats"]["player_summaries"][steam_id]["rounds_played"] = json!(rounds_played);
+    let players = body["players"].as_array_mut().unwrap();
+    let entry = players
+        .iter_mut()
+        .find(|p| p["steam_id"] == steam_id)
+        .expect("player in body");
+    entry["stats"]["damage"] = json!(damage);
+    entry["stats"]["rounds_played"] = json!(rounds_played);
+    // A stale map-total ADR the portal must not trust.
+    entry["stats"]["adr"] = json!(1.0);
+}
+
+/// The 2026-11-28 Jiffz case: P1 played map 1 (19 rounds, 1121 damage) and
+/// was only in warmup on map 2 (17 rounds). Map 2's stats credit him with 0
+/// rounds, so his ADR is 1121 / 19 = 59.0 — not 1121 / 36 = 31.1.
+#[tokio::test]
+async fn test_stats_leaderboard_ignores_warmup_only_map() {
+    let app = TestApp::new().await;
+    let fixture = setup_awards_fixture(&app, "stats-lb-warmup-only").await;
+
+    let mut map1 = core_stats_body(
+        &[
+            core_stats(P1_STEAM, 15, 12, 3, 1121),
+            core_stats(P2_STEAM, 18, 10, 4, 1900),
+        ],
+        19,
+        &fixture.match_time,
+        "warmup_only_1.dem",
+    );
+    set_rounds_played(&mut map1, P1_STEAM, 1121, 19);
+    set_rounds_played(&mut map1, P2_STEAM, 1900, 19);
+    submit_linked_demo(&app, &fixture, "demos/warmup_only_1.dem", &map1).await;
+
+    let mut map2 = core_stats_body(
+        &[
+            core_stats(P1_STEAM, 0, 0, 0, 0),
+            core_stats(P2_STEAM, 12, 8, 2, 1700),
+        ],
+        17,
+        &fixture.match_time,
+        "warmup_only_2.dem",
+    );
+    set_rounds_played(&mut map2, P1_STEAM, 0, 0);
+    set_rounds_played(&mut map2, P2_STEAM, 1700, 17);
+    submit_linked_demo(&app, &fixture, "demos/warmup_only_2.dem", &map2).await;
+
+    let rows = get_tournament_stats_leaderboard(&app, &fixture.tournament_id, "").await;
+    let p1 = find_row(&rows, fixture.p1_player_id);
+    assert_eq!(p1["rounds_played"], 19.0, "map 2 adds no rounds");
+    assert_eq!(p1["demos_counted"], 1, "map 2 is not a demo P1 played");
+    approx(p1["adr"].as_f64().unwrap(), 1121.0 / 19.0);
+    assert_eq!(format!("{:.1}", p1["adr"].as_f64().unwrap()), "59.0");
+
+    let p2 = find_row(&rows, fixture.p2_player_id);
+    assert_eq!(p2["rounds_played"], 36.0);
+    approx(p2["adr"].as_f64().unwrap(), 3600.0 / 36.0);
+
+    // demo_players: P1's map-2 row records 0 rounds (ADR 0); P2's ADR is
+    // damage over their own rounds, not the submitted (stale) adr.
+    let rows: Vec<(String, String, Option<i32>, f64)> = sqlx::query_as(
+        "SELECT d.file_name, dp.steam_id, dp.rounds_played, dp.adr
+         FROM demo_players dp JOIN demos d ON d.id = dp.demo_id
+         WHERE d.file_name LIKE 'warmup_only_%'
+         ORDER BY d.file_name, dp.steam_id",
+    )
+    .fetch_all(app.pool())
+    .await
+    .unwrap();
+    let get = |file: &str, steam: &str| {
+        rows.iter()
+            .find(|(f, s, _, _)| f == file && s == steam)
+            .map_or_else(
+                || panic!("no demo_players row {file} {steam}: {rows:?}"),
+                |(_, _, r, a)| (*r, *a),
+            )
+    };
+    assert_eq!(get("warmup_only_2.dem", P1_STEAM), (Some(0), 0.0));
+    let (p2_rounds, p2_adr) = get("warmup_only_2.dem", P2_STEAM);
+    assert_eq!(p2_rounds, Some(17));
+    approx(p2_adr, 100.0);
+    let (_, p1_map1_adr) = get("warmup_only_1.dem", P1_STEAM);
+    approx(p1_map1_adr, 1121.0 / 19.0);
+}
+
 /// The season leaderboard sums one player's stats across every tournament in
 /// the season, and ADR is weighted over the combined damage and rounds.
 #[tokio::test]

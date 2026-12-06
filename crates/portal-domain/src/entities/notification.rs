@@ -3,7 +3,8 @@
 
 use chrono::{DateTime, Utc};
 use portal_core::{
-    NotificationId, TournamentId, TournamentMatchId, TournamentRegistrationId, UserId,
+    NotificationDeliveryId, NotificationId, TournamentId, TournamentMatchId,
+    TournamentRegistrationId, UserId,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -102,6 +103,24 @@ impl NotificationKind {
                 | Self::MapResult
                 | Self::MatchFinished
         )
+    }
+
+    /// How long a channel post of this kind is worth sending. Past it the
+    /// post is dropped (`expired`): "check-in is open" an hour after
+    /// check-in closed is noise.
+    #[must_use]
+    pub fn channel_ttl(self) -> chrono::Duration {
+        match self {
+            Self::CheckinOpen | Self::CheckinReminder => chrono::Duration::minutes(30),
+            Self::ServerReady | Self::ServerAssignedFromQueue | Self::ServerQueued => {
+                chrono::Duration::hours(1)
+            }
+            Self::MatchLive | Self::VetoStarted => chrono::Duration::hours(2),
+            Self::MapResult | Self::MatchFinished | Self::ResultFinal | Self::ResultToConfirm => {
+                chrono::Duration::hours(12)
+            }
+            _ => chrono::Duration::hours(24),
+        }
     }
 
     /// Whether the event is only for the tournament's channel: play-by-play
@@ -259,10 +278,199 @@ impl MatchNotificationContext {
 #[derive(Debug, Clone)]
 pub struct TournamentNotificationSettings {
     pub tournament_id: TournamentId,
+    /// The webhook URL, decrypted. `None` when there is none, or when it is
+    /// stored encrypted and cannot be decrypted ([`Self::webhook_unreadable`]).
     pub discord_webhook_url: Option<String>,
+    /// A webhook is stored encrypted, but the server's `PORTAL_SECRETS_KEY`
+    /// is missing or different: it must be pasted again.
+    pub webhook_unreadable: bool,
     pub discord_enabled: bool,
     pub updated_at: DateTime<Utc>,
     pub updated_by: Option<UserId>,
+    /// Set when Discord said the webhook is gone (401/403/404); nothing is
+    /// sent to it until a new URL is saved.
+    pub webhook_broken_at: Option<DateTime<Utc>>,
+    /// Why: [`BROKEN_WEBHOOK_DELETED`] or [`BROKEN_WEBHOOK_UNAUTHORIZED`].
+    pub webhook_broken_reason: Option<String>,
+    pub last_delivered_at: Option<DateTime<Utc>>,
+    pub last_failed_at: Option<DateTime<Utc>>,
+    /// The last failure, without the URL.
+    pub last_error: Option<String>,
+}
+
+impl TournamentNotificationSettings {
+    /// Whether a webhook is stored, readable or not.
+    #[must_use]
+    pub const fn has_webhook(&self) -> bool {
+        self.discord_webhook_url.is_some() || self.webhook_unreadable
+    }
+}
+
+/// Discord answered 404: the webhook was deleted.
+pub const BROKEN_WEBHOOK_DELETED: &str = "webhook_deleted";
+/// Discord answered 401/403: the webhook's token is no longer valid.
+pub const BROKEN_WEBHOOK_UNAUTHORIZED: &str = "webhook_unauthorized";
+
+/// Where a delivery goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeliveryTargetKind {
+    /// A tournament's Discord channel webhook; the target id is the
+    /// tournament's.
+    TournamentChannel,
+}
+
+impl DeliveryTargetKind {
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TournamentChannel => "tournament_channel",
+        }
+    }
+}
+
+impl FromStr for DeliveryTargetKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "tournament_channel" => Ok(Self::TournamentChannel),
+            other => Err(format!("unknown delivery target: {other}")),
+        }
+    }
+}
+
+/// Where a delivery is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    /// Waiting to be sent (first time, or again after a failure).
+    Pending,
+    /// Claimed by the worker and being sent.
+    Sending,
+    Sent,
+    /// Given up: Discord refused it, or it failed too often.
+    Failed,
+    /// Not sent in time to be worth sending.
+    Expired,
+    /// Not sent because the channel was switched off or removed.
+    Skipped,
+}
+
+impl DeliveryStatus {
+    /// Every status.
+    pub const ALL: [Self; 6] = [
+        Self::Pending,
+        Self::Sending,
+        Self::Sent,
+        Self::Failed,
+        Self::Expired,
+        Self::Skipped,
+    ];
+
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sending => "sending",
+            Self::Sent => "sent",
+            Self::Failed => "failed",
+            Self::Expired => "expired",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Whether an organiser may send it again.
+    #[must_use]
+    pub const fn retryable(self) -> bool {
+        matches!(self, Self::Failed | Self::Expired | Self::Skipped)
+    }
+}
+
+impl FromStr for DeliveryStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| format!("unknown delivery status: {s}"))
+    }
+}
+
+/// What a tournament channel post says. Stored as the delivery's payload
+/// and rendered when it is sent, so the rendering can change without a
+/// migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelPostPayload {
+    pub tournament_name: String,
+    pub title: String,
+    pub body: String,
+    /// SPA path of the match page.
+    pub link: String,
+}
+
+/// A delivery to queue.
+#[derive(Debug, Clone)]
+pub struct NewDelivery {
+    pub target_kind: DeliveryTargetKind,
+    pub target_id: uuid::Uuid,
+    pub kind: NotificationKind,
+    pub payload: serde_json::Value,
+    /// The target receives each key once.
+    pub dedupe_key: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A queued (or finished) delivery.
+#[derive(Debug, Clone)]
+pub struct NotificationDelivery {
+    pub id: NotificationDeliveryId,
+    pub target_kind: String,
+    pub target_id: uuid::Uuid,
+    /// Kept as text, like [`Notification::kind`].
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub dedupe_key: String,
+    pub status: DeliveryStatus,
+    /// Failed attempts so far (a rate-limit wait is not one).
+    pub attempts: i32,
+    pub next_attempt_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub claimed_at: Option<DateTime<Utc>>,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub discord_message_id: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// How a send attempt ended, for the outbox row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryResult {
+    Sent {
+        at: DateTime<Utc>,
+        discord_message_id: Option<i64>,
+    },
+    /// Back to `pending`, to be tried at `next_attempt_at`.
+    Retry {
+        next_attempt_at: DateTime<Utc>,
+        error: String,
+        /// False for a wait that is not the target's fault (rate limit).
+        counts_as_attempt: bool,
+    },
+    /// Done without sending: `Failed`, `Expired` or `Skipped`.
+    Finished {
+        status: DeliveryStatus,
+        error: String,
+    },
+}
+
+/// The outbox at a glance, for metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutboxStats {
+    pub pending: i64,
+    pub oldest_pending_at: Option<DateTime<Utc>>,
 }
 
 /// A registration whose side has not checked in and whose window closes soon.

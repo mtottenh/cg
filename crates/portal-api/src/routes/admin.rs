@@ -81,6 +81,14 @@ pub fn routes() -> Router<AppState> {
             post(notifications::test_notification_settings),
         )
         .route(
+            "/tournaments/{tournament_id}/notification-deliveries",
+            get(notifications::list_notification_deliveries),
+        )
+        .route(
+            "/tournaments/{tournament_id}/notification-deliveries/{delivery_id}/retry",
+            post(notifications::retry_notification_delivery),
+        )
+        .route(
             "/tournaments/{tournament_id}/matches/{match_id}/check-in-window",
             post(tournaments::admin_set_check_in_window),
         )

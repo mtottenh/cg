@@ -77,12 +77,21 @@ fn note(title: &str, key: Option<&str>) -> NewNotification {
     }
 }
 
-/// A local stand-in for Discord: records every post, answers 204, or 404
-/// when the webhook path contains `missing`, or 500 to the first two posts
-/// to a path containing `fail2`.
-async fn discord_stub() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
+/// What the Discord stand-in has been sent: (webhook path, body).
+pub type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// A local stand-in for Discord. Records every post and answers by the
+/// webhook path:
+/// - `missing`: 404 (a deleted webhook);
+/// - `revoked`: 401;
+/// - `fail2`: 500 to the first two posts, then 204;
+/// - `ratelimited`: 429 with `retry_after: 30` to the first post, then 204;
+/// - `bucket`: 204 with `X-RateLimit-Remaining: 0` and a 20 s reset;
+/// - anything else: 204.
+pub async fn discord_stub() -> (String, Seen) {
     use axum::extract::Path;
-    let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    use axum::response::IntoResponse;
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&seen);
     let router = axum::Router::new().route(
         "/api/webhooks/{*rest}",
@@ -90,17 +99,36 @@ async fn discord_stub() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
             move |Path(rest): Path<String>, axum::Json(body): axum::Json<Value>| {
                 let recorded = Arc::clone(&recorded);
                 async move {
-                    let missing = rest.contains("missing");
-                    let mut recorded = recorded.lock().unwrap();
-                    let earlier = recorded.iter().filter(|(p, _)| *p == rest).count();
-                    let failing = rest.contains("fail2") && earlier < 2;
-                    recorded.push((rest, body));
-                    if missing {
-                        StatusCode::NOT_FOUND
-                    } else if failing {
-                        StatusCode::INTERNAL_SERVER_ERROR
+                    let earlier = {
+                        let mut recorded = recorded.lock().unwrap();
+                        let earlier = recorded.iter().filter(|(p, _)| *p == rest).count();
+                        recorded.push((rest.clone(), body));
+                        earlier
+                    };
+                    if rest.contains("missing") {
+                        StatusCode::NOT_FOUND.into_response()
+                    } else if rest.contains("revoked") {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    } else if rest.contains("fail2") && earlier < 2 {
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    } else if rest.contains("ratelimited") && earlier < 1 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({ "retry_after": 30.0, "global": false })),
+                        )
+                            .into_response()
+                    } else if rest.contains("bucket") {
+                        (
+                            StatusCode::NO_CONTENT,
+                            [
+                                ("x-ratelimit-bucket", "stub-bucket"),
+                                ("x-ratelimit-remaining", "0"),
+                                ("x-ratelimit-reset-after", "20"),
+                            ],
+                        )
+                            .into_response()
                     } else {
-                        StatusCode::NO_CONTENT
+                        StatusCode::NO_CONTENT.into_response()
                     }
                 }
             },
@@ -114,9 +142,19 @@ async fn discord_stub() -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
     (format!("http://{addr}"), seen)
 }
 
-/// Send what is waiting for Discord. Posts go out from a background task;
-/// callers wait on the stub for them.
-async fn deliver_channel_posts(_state: &AppState) {}
+/// How many posts went to the webhook at `path` (`"{id}/{token}"`).
+pub fn hits(seen: &Seen, path: &str) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .count()
+}
+
+/// Send what is waiting for Discord now, as the delivery worker would.
+pub async fn deliver_channel_posts(state: &AppState) {
+    state.notifier.drain_deliveries(Utc::now()).await;
+}
 
 // =============================================================================
 // Who is told what
@@ -604,6 +642,7 @@ async fn discord_delivery_posts_events_and_reports_failures() {
     )
     .await
     .assert_status(StatusCode::CREATED);
+    deliver_channel_posts(&state).await;
     let posted = wait_for(5, || {
         let seen = Arc::clone(&seen);
         async move {
@@ -651,7 +690,7 @@ async fn discord_delivery_posts_events_and_reports_failures() {
             counter: false,
         })
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    deliver_channel_posts(&state).await;
     assert_eq!(seen.lock().unwrap().len(), before);
 }
 
@@ -717,7 +756,7 @@ async fn discord_follows_a_match_played_on_the_game_server() {
     .await
     .assert_status(StatusCode::OK);
     event(json!({ "event": "series_start", "matchid": matchzy_id })).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    deliver_channel_posts(&state).await;
     assert!(titles(&seen).is_empty(), "{:?}", titles(&seen));
 
     // Posting on: the match is followed from here.
@@ -750,13 +789,9 @@ async fn discord_follows_a_match_played_on_the_game_server() {
     }))
     .await;
 
-    let posts = wait_for(5, || {
-        let got = titles(&seen);
-        async move { (got.len() >= 5).then_some(got) }
-    })
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(titles(&seen).len(), 5, "{:?}", titles(&seen));
+    deliver_channel_posts(&state).await;
+    let posts = titles(&seen);
+    assert_eq!(posts.len(), 5, "{posts:?}");
     let expected = [
         ("Match live: ", " is live"),
         ("Map result: Map 1", "won 13-7"),
@@ -793,10 +828,10 @@ async fn proposal_event(app: &TestApp, mid: &str) -> portal_domain::services::No
     }
 }
 
-/// A post Discord did not take is not marked as posted: the next time the
-/// event fires it is sent again, and then only once.
+/// A post Discord did not take is retried with backoff until it is, and
+/// then sent once: a repeat of the event queues nothing new.
 #[tokio::test]
-async fn a_failed_channel_post_is_sent_when_the_event_repeats() {
+async fn a_failed_channel_post_is_retried_and_sent_once() {
     let (app, state) = TestApp::new_with_agent_dev_auth_and_state().await;
     let (stub, seen) = discord_stub().await;
     state.notifier.redirect_discord_for_tests(&stub);
@@ -811,13 +846,7 @@ async fn a_failed_channel_post_is_sent_when_the_event_repeats() {
     )
     .await
     .assert_status(StatusCode::OK);
-    let hits = |seen: &Arc<Mutex<Vec<(String, Value)>>>| {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .filter(|(path, _)| path == "4/fail2-token")
-            .count()
-    };
+    let path = "4/fail2-token";
 
     let when = Utc::now() + Duration::hours(30);
     app.post_json(
@@ -826,27 +855,67 @@ async fn a_failed_channel_post_is_sent_when_the_event_repeats() {
     )
     .await
     .assert_status(StatusCode::CREATED);
-    deliver_channel_posts(&state).await;
-    wait_for(5, || {
-        let n = hits(&seen);
-        async move { (n >= 2).then_some(()) }
-    })
-    .await;
+    let now = Utc::now();
+    let first = state.notifier.drain_deliveries(now).await;
+    assert_eq!((first.sent, first.retried), (0, 1), "{first:?}");
+    assert_eq!(hits(&seen, path), 1);
+    // Backing off: not tried again straight away.
+    state.notifier.drain_deliveries(now).await;
+    assert_eq!(hits(&seen, path), 1);
+    let failing = app
+        .get_auth(&format!(
+            "/v1/admin/tournaments/{tid}/notification-settings"
+        ))
+        .await
+        .json::<Value>()["data"]["delivery"]
+        .clone();
+    assert_eq!(failing["state"], "failing", "{failing}");
+    assert_eq!(failing["pending_count"], 1, "{failing}");
+    assert!(
+        failing["last_error"].as_str().unwrap().contains("HTTP 500"),
+        "{failing}"
+    );
 
-    // The lifecycle pass (or anything else) announces it again.
-    state.notifier.emit(proposal_event(&app, &mid).await).await;
-    deliver_channel_posts(&state).await;
-    wait_for(5, || {
-        let n = hits(&seen);
-        async move { (n >= 3).then_some(()) }
-    })
-    .await;
+    state
+        .notifier
+        .drain_deliveries(now + Duration::minutes(1))
+        .await;
+    assert_eq!(hits(&seen, path), 2);
+    let sent = state
+        .notifier
+        .drain_deliveries(now + Duration::minutes(5))
+        .await;
+    assert_eq!(sent.sent, 1, "{sent:?}");
+    assert_eq!(hits(&seen, path), 3);
 
-    // Delivered now; a further repeat posts nothing.
+    // The lifecycle pass (or anything else) announces it again: nothing new.
     state.notifier.emit(proposal_event(&app, &mid).await).await;
-    deliver_channel_posts(&state).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(hits(&seen), 3);
+    state
+        .notifier
+        .drain_deliveries(now + Duration::minutes(10))
+        .await;
+    assert_eq!(hits(&seen, path), 3);
+    let healthy = app
+        .get_auth(&format!(
+            "/v1/admin/tournaments/{tid}/notification-settings"
+        ))
+        .await
+        .json::<Value>()["data"]["delivery"]
+        .clone();
+    assert_eq!(healthy["state"], "healthy", "{healthy}");
+    assert_eq!(healthy["pending_count"], 0, "{healthy}");
+    let listed = app
+        .get_auth(&format!(
+            "/v1/admin/tournaments/{tid}/notification-deliveries"
+        ))
+        .await
+        .json::<Value>()["data"]["items"]
+        .clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["status"], "sent");
+    assert_eq!(listed[0]["attempts"], 2);
+    assert_eq!(listed[0]["kind"], "proposal_received");
+    assert_eq!(listed[0]["title"], "New match time proposed");
 }
 
 /// Names are users' text: a team or tournament name cannot turn a channel

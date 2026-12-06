@@ -557,6 +557,12 @@ define_id!(
     NotificationId
 );
 
+define_id!(
+    /// Unique identifier for one queued delivery of a notification to an
+    /// outside channel (a Discord webhook).
+    NotificationDeliveryId
+);
+
 // Bot / Service IDs
 define_id!(
     /// Unique identifier for an API key used by bots and services.

@@ -9,13 +9,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use portal_core::errors::DomainError;
 use portal_core::ids::{
-    DisputeId, NotificationId, ResultClaimId, ScheduleProposalId, TournamentId, TournamentMatchId,
-    TournamentRegistrationId, UserId, VetoSessionId,
+    DisputeId, NotificationDeliveryId, NotificationId, ResultClaimId, ScheduleProposalId,
+    TournamentId, TournamentMatchId, TournamentRegistrationId, UserId, VetoSessionId,
 };
 use tracing::warn;
 
 use crate::entities::notification::{
-    Audience, MatchNotificationContext, NewNotification, Notification, NotificationKind,
+    Audience, ChannelPostPayload, DeliveryStatus, DeliveryTargetKind, MatchNotificationContext,
+    NewDelivery, NewNotification, Notification, NotificationDelivery, NotificationKind,
     TournamentNotificationSettings,
 };
 use crate::repositories::NotificationRepository;
@@ -152,20 +153,6 @@ impl NotificationEvent {
     }
 }
 
-/// What to post to the tournament's Discord channel, if it has one.
-#[derive(Debug, Clone)]
-pub struct DiscordPost {
-    pub tournament_id: TournamentId,
-    pub tournament_name: String,
-    pub title: String,
-    pub body: String,
-    /// SPA path; the API prefixes its public URL.
-    pub link: String,
-    /// The channel hears of this key once
-    /// ([`NotificationService::claim_channel_post`]).
-    pub dedupe_key: String,
-}
-
 /// Everything a notification says, before recipients are resolved.
 struct Draft {
     kind: NotificationKind,
@@ -228,32 +215,30 @@ impl<R: NotificationRepository> NotificationService<R> {
         &self.repo
     }
 
-    /// Record the event for everyone it concerns.
+    /// Record the event for everyone it concerns, and queue it for the
+    /// tournament's Discord channel when it goes there and the channel is
+    /// on.
     ///
-    /// Returns what to post to Discord when the event is one that goes there.
-    /// The caller still has to [`claim_channel_post`](Self::claim_channel_post)
-    /// before posting, which is what stops a repeat of an event that was
-    /// already posted.
-    /// Never fails: errors are logged.
-    pub async fn notify(&self, event: NotificationEvent) -> Option<DiscordPost> {
+    /// Returns whether a channel delivery was queued (the caller nudges the
+    /// delivery worker). A repeat of an event queues nothing: the outbox
+    /// keeps one delivery per channel and key. Never fails: errors are
+    /// logged.
+    pub async fn notify(&self, event: NotificationEvent) -> bool {
         match self.try_notify(&event).await {
-            Ok(post) => post,
+            Ok(queued) => queued,
             Err(e) => {
                 warn!(match_id = %event.match_id(), error = %e, "notification not recorded");
-                None
+                false
             }
         }
     }
 
-    async fn try_notify(
-        &self,
-        event: &NotificationEvent,
-    ) -> Result<Option<DiscordPost>, DomainError> {
+    async fn try_notify(&self, event: &NotificationEvent) -> Result<bool, DomainError> {
         let Some(ctx) = self.repo.match_context(event.match_id()).await? else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(draft) = draft(event, &ctx) else {
-            return Ok(None);
+            return Ok(false);
         };
         // The channel is told whether or not anybody is notified in the
         // app: a side with no members to notify, or an event that is for the
@@ -275,59 +260,54 @@ impl<R: NotificationRepository> NotificationService<R> {
                 match_id: Some(ctx.match_id),
                 dedupe_key: Some(draft.dedupe_key.clone()),
             };
-            // A repeat of an event everyone already has writes nothing. The
-            // channel post is still returned: the channel keeps its own record
-            // of what it was sent (`claim_channel_post`), and a post whose
-            // send failed must get another chance when the event repeats.
+            // Written independently of the channel delivery below: a crash
+            // between the two is healed by the next repeat of the event,
+            // because both are deduplicated on their own keys.
             self.repo.insert_for_users(&users, &new).await?;
         }
         if !draft.kind.goes_to_discord() {
-            return Ok(None);
+            return Ok(false);
         }
-        Ok(Some(DiscordPost {
-            tournament_id: ctx.tournament_id,
+        self.queue_channel_post(&ctx, draft).await
+    }
+
+    /// Queue `draft` for the tournament's channel if one is connected and
+    /// posting is on. Events while posting is off are not kept for later.
+    async fn queue_channel_post(
+        &self,
+        ctx: &MatchNotificationContext,
+        draft: Draft,
+    ) -> Result<bool, DomainError> {
+        let on = self
+            .repo
+            .get_settings(ctx.tournament_id)
+            .await?
+            .is_some_and(|s| s.discord_enabled && s.has_webhook());
+        if !on {
+            return Ok(false);
+        }
+        let payload = ChannelPostPayload {
             tournament_name: ctx.tournament_name.clone(),
             title: draft.title,
             body: draft.body,
             link: ctx.link(),
+        };
+        let delivery = NewDelivery {
+            target_kind: DeliveryTargetKind::TournamentChannel,
+            target_id: ctx.tournament_id.as_uuid(),
+            kind: draft.kind,
+            payload: serde_json::to_value(&payload)
+                .map_err(|e| DomainError::Internal(e.to_string()))?,
             dedupe_key: draft.channel_key.unwrap_or(draft.dedupe_key),
-        }))
-    }
-
-    /// Whether `post` has not been sent to its tournament's channel yet;
-    /// records it as sent. An error is logged and reads as "already sent",
-    /// so a failing database cannot make the channel repeat itself.
-    pub async fn claim_channel_post(&self, post: &DiscordPost) -> bool {
-        match self
-            .repo
-            .claim_channel_post(post.tournament_id, &post.dedupe_key)
-            .await
-        {
-            Ok(new) => new,
-            Err(e) => {
-                warn!(tournament_id = %post.tournament_id, error = %e,
-                    "could not record the channel post");
-                false
-            }
-        }
-    }
-
-    /// Forget that `post` was sent, after sending it failed, so a repeat of
-    /// the event posts it. Errors are logged.
-    pub async fn release_channel_post(&self, post: &DiscordPost) {
-        if let Err(e) = self
-            .repo
-            .release_channel_post(post.tournament_id, &post.dedupe_key)
-            .await
-        {
-            warn!(tournament_id = %post.tournament_id, error = %e,
-                "could not release the channel post");
-        }
+            expires_at: Utc::now() + draft.kind.channel_ttl(),
+        };
+        self.repo.enqueue_delivery(&delivery).await
     }
 
     /// Remind every side whose check-in window closes within `within` and
     /// that has not checked in. Each side is reminded once per match.
-    pub async fn remind_check_ins(&self, now: DateTime<Utc>, within: Duration) -> Vec<DiscordPost> {
+    /// Returns how many channel posts were queued.
+    pub async fn remind_check_ins(&self, now: DateTime<Utc>, within: Duration) -> usize {
         let candidates = match self
             .repo
             .check_in_reminder_candidates(now, now + within)
@@ -336,12 +316,12 @@ impl<R: NotificationRepository> NotificationService<R> {
             Ok(c) => c,
             Err(e) => {
                 warn!(error = %e, "could not list check-in reminders");
-                return Vec::new();
+                return 0;
             }
         };
-        let mut posts = Vec::new();
+        let mut queued = 0;
         for c in candidates {
-            if let Some(post) = self
+            if self
                 .notify(NotificationEvent::CheckinReminder {
                     match_id: c.match_id,
                     registration_id: c.registration_id,
@@ -349,10 +329,10 @@ impl<R: NotificationRepository> NotificationService<R> {
                 })
                 .await
             {
-                posts.push(post);
+                queued += 1;
             }
         }
-        posts
+        queued
     }
 
     /// A page of the user's notifications, newest first.
@@ -443,7 +423,7 @@ impl<R: NotificationRepository> NotificationService<R> {
             Some(url) => url.is_some(),
             None => current
                 .as_ref()
-                .is_some_and(|s| s.discord_webhook_url.is_some()),
+                .is_some_and(TournamentNotificationSettings::has_webhook),
         };
         if discord_enabled && !will_have_url {
             return Err(DomainError::InvalidState(
@@ -453,6 +433,78 @@ impl<R: NotificationRepository> NotificationService<R> {
         self.repo
             .upsert_settings(tournament_id, discord_enabled, webhook, updated_by)
             .await
+    }
+}
+
+impl<R: NotificationRepository> NotificationService<R> {
+    /// How many of the tournament channel's posts are waiting to be sent.
+    pub async fn pending_channel_posts(
+        &self,
+        tournament_id: TournamentId,
+    ) -> Result<i64, DomainError> {
+        self.repo
+            .pending_deliveries(
+                DeliveryTargetKind::TournamentChannel,
+                tournament_id.as_uuid(),
+            )
+            .await
+    }
+
+    /// The tournament channel's recent deliveries, newest first.
+    pub async fn channel_deliveries(
+        &self,
+        tournament_id: TournamentId,
+        status: Option<DeliveryStatus>,
+        limit: i64,
+    ) -> Result<Vec<NotificationDelivery>, DomainError> {
+        self.repo
+            .list_deliveries(
+                DeliveryTargetKind::TournamentChannel,
+                tournament_id.as_uuid(),
+                status,
+                limit.clamp(1, 100),
+            )
+            .await
+    }
+
+    /// Send a failed, expired or skipped channel post again, now. It gets
+    /// a fresh time-to-live from now, as for its kind.
+    ///
+    /// # Errors
+    ///
+    /// `LookupFailed` (404) when the tournament has no such delivery,
+    /// `Conflict` (409) when it is not failed, expired or skipped.
+    pub async fn retry_channel_delivery(
+        &self,
+        tournament_id: TournamentId,
+        id: NotificationDeliveryId,
+        now: DateTime<Utc>,
+    ) -> Result<NotificationDelivery, DomainError> {
+        let target = DeliveryTargetKind::TournamentChannel;
+        let current = self
+            .repo
+            .get_delivery(target, tournament_id.as_uuid(), id)
+            .await?
+            .ok_or_else(|| DomainError::LookupFailed {
+                resource: "notification delivery",
+                query: id.to_string(),
+            })?;
+        if !current.status.retryable() {
+            return Err(DomainError::Conflict(format!(
+                "Only failed, expired or skipped deliveries can be retried; this one is {}",
+                current.status.as_str()
+            )));
+        }
+        let ttl = current
+            .kind
+            .parse::<NotificationKind>()
+            .map_or(Duration::hours(1), NotificationKind::channel_ttl);
+        self.repo
+            .requeue_delivery(target, tournament_id.as_uuid(), id, now, now + ttl)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Conflict("The delivery changed meanwhile; reload".to_string())
+            })
     }
 }
 

@@ -544,8 +544,18 @@ impl AppState {
 
         // Create action item repository
         let action_item_repo = ActionItemRepository::new(db_pool.clone());
+        // PORTAL_SECRETS_KEY encrypts webhook URLs at rest. Unset (dev,
+        // tests): plaintext. Set but unusable: logged, and treated as unset.
+        let secrets = match portal_db::SecretBox::from_env() {
+            Ok(secrets) => secrets.map(Arc::new),
+            Err(e) => {
+                tracing::error!(error = %e,
+                    "PORTAL_SECRETS_KEY is unusable; webhook URLs will not be encrypted");
+                None
+            }
+        };
         let notifier = crate::notifications::Notifier::from_env(Arc::new(
-            portal_db::PgNotificationRepository::new(db_pool.clone()),
+            portal_db::PgNotificationRepository::new(db_pool.clone()).with_secrets(secrets),
         ));
 
         // Create storage backend

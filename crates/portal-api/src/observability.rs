@@ -125,6 +125,70 @@ pub fn record_demo_upload(outcome: portal_core::types::DemoUploadOutcome) {
     metrics::counter!("portal_api_demo_uploads_total", "outcome" => outcome.as_str()).increment(1);
 }
 
+/// A delivery's notification kind as a bounded label: a known
+/// `NotificationKind` name, else `other`.
+fn notification_kind_label(kind: &str) -> &'static str {
+    kind.parse::<portal_domain::entities::notification::NotificationKind>()
+        .map_or(
+            "other",
+            portal_domain::entities::notification::NotificationKind::as_str,
+        )
+}
+
+/// Record a Discord delivery outcome (`sent` / `retry` / `failed` /
+/// `expired` / `skipped`) for a notification kind.
+pub fn record_discord_delivery(kind: &str, outcome: &'static str) {
+    metrics::counter!(
+        "portal_discord_deliveries_total",
+        "target_kind" => "tournament_channel",
+        "kind" => notification_kind_label(kind),
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
+/// Record how long a delivered post waited in the outbox.
+pub fn record_discord_delivery_latency(target_kind: &str, waited: Duration) {
+    let target_kind = match target_kind {
+        "tournament_channel" => "tournament_channel",
+        _ => "other",
+    };
+    metrics::histogram!(
+        "portal_discord_delivery_latency_seconds",
+        "target_kind" => target_kind,
+    )
+    .record(waited.as_secs_f64());
+}
+
+/// Record Discord's answer to one request (`2xx`, `429`, `401`, `403`,
+/// `404`, `4xx`, `5xx`, `transport`). 401/403/429 count towards Discord's
+/// invalid-request limit; alert on them.
+pub fn record_discord_response(outcome: &portal_discord::SendOutcome) {
+    if let Some(class) = outcome.status_class() {
+        metrics::counter!("portal_discord_http_responses_total", "status_class" => class)
+            .increment(1);
+    }
+}
+
+/// Record a send held back or refused by a rate limit (`route` / `global`).
+pub fn record_discord_rate_limited(scope: &'static str) {
+    metrics::counter!("portal_discord_rate_limited_total", "scope" => scope).increment(1);
+}
+
+/// Set the outbox backlog gauges.
+pub fn record_discord_outbox(
+    pending: i64,
+    oldest_pending_at: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    #[allow(clippy::cast_precision_loss)]
+    metrics::gauge!("portal_discord_outbox_pending").set(pending as f64);
+    let oldest = oldest_pending_at
+        .and_then(|t| (now - t).to_std().ok())
+        .map_or(0.0, |d| d.as_secs_f64());
+    metrics::gauge!("portal_discord_outbox_oldest_seconds").set(oldest);
+}
+
 /// Record a WebSocket message on the given channel kind and direction.
 pub fn record_ws_message(kind: &'static str, direction: &'static str) {
     metrics::counter!(

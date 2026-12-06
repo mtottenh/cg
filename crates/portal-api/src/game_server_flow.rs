@@ -1921,7 +1921,8 @@ async fn reconcile_stale(
     };
     let scores = (series("team1"), series("team2"));
     tracing::warn!(reservation_id = %reservation.id, gamestate, ?scores,
-        "reconciling silent reservation");
+        "reconciling silent reservation (webhooks lost? 429s on game-server routes are logged \
+         and counted in portal_api_rate_limited_total)");
 
     if let (Some(s1), Some(s2)) = scores
         && s1 != s2
@@ -1938,6 +1939,20 @@ async fn reconcile_stale(
         });
         ingest_server_event(state, reservation, synthetic).await?;
         return Ok(true);
+    }
+
+    // The server holds no series any more and reported no score (MatchZy
+    // resets once a series ends). Settle from what the portal recorded,
+    // after recovering lost map results from their demos: a participant
+    // who has clinched the series wins it exactly as series_end would have
+    // said.
+    match settle_from_recorded_maps(state, reservation).await? {
+        RecordedSeries::Settled => return Ok(true),
+        RecordedSeries::WaitForDemo => {
+            state.server_reservation_repo.touch(reservation.id).await?;
+            return Ok(false);
+        }
+        RecordedSeries::Undecided => {}
     }
 
     // The server holds no series any more (it restarted, or the match was
@@ -1959,6 +1974,70 @@ async fn reconcile_stale(
         .await?;
     broadcast_assignment(state, reservation.match_id, "failed", None, Some(&reason));
     Ok(true)
+}
+
+/// What the portal's own record of a silent series supports.
+enum RecordedSeries {
+    /// A participant clinched it: settled through a synthetic `series_end`.
+    Settled,
+    /// Not decided yet, but a demo for an open map is still being parsed.
+    WaitForDemo,
+    /// Not decided: needs an admin.
+    Undecided,
+}
+
+/// Settle a series the server no longer holds from the maps the portal
+/// recorded — filling maps whose `map_result` was lost from their demos
+/// first ([`crate::series_recovery`]). Settles only when one participant
+/// has clinched (won more than half the maps of the format).
+async fn settle_from_recorded_maps(
+    state: &AppState,
+    reservation: &ServerReservation,
+) -> Result<RecordedSeries, DomainError> {
+    let match_ = get_match(state, reservation.match_id).await?;
+    let mut games = state
+        .tournament_match_game_repo
+        .list_by_match(reservation.match_id)
+        .await?;
+    let fill = crate::series_recovery::fill_lost_maps_from_demos(state, &match_, &games).await;
+    if fill.filled > 0 {
+        games = state
+            .tournament_match_game_repo
+            .list_by_match(reservation.match_id)
+            .await?;
+        record_series_progress(state, reservation.match_id).await;
+    }
+    let (_, p1, p2) = tally_finished_maps(
+        games.iter().map(|g| g.winner_registration_id),
+        match_.participant1_registration_id,
+        match_.participant2_registration_id,
+    );
+    let (p1, p2) = (
+        i32::try_from(p1).unwrap_or(i32::MAX),
+        i32::try_from(p2).unwrap_or(i32::MAX),
+    );
+    let wins_required = match_.match_format.wins_required();
+    if (p1 >= wins_required) != (p2 >= wins_required) {
+        tracing::warn!(reservation_id = %reservation.id, match_id = %reservation.match_id,
+            p1, p2, demo_filled = fill.filled,
+            "series_end was lost; settling the clinched series from the recorded maps");
+        let synthetic = serde_json::json!({
+            "event": "series_end",
+            "matchid": reservation.matchzy_id,
+            "team1_series_score": p1,
+            "team2_series_score": p2,
+            "reconciled": true,
+            "source": "recorded_maps",
+        });
+        ingest_server_event(state, reservation, synthetic).await?;
+        return Ok(RecordedSeries::Settled);
+    }
+    if fill.waiting {
+        tracing::info!(reservation_id = %reservation.id,
+            "silent series undecided; waiting for a linked demo to finish parsing");
+        return Ok(RecordedSeries::WaitForDemo);
+    }
+    Ok(RecordedSeries::Undecided)
 }
 
 /// Finished maps recorded for the match: (count, won by participant 1,

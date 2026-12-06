@@ -601,6 +601,9 @@ impl From<ServerReservationRow> for ServerReservation {
                 mismatch_since: row.password_mismatch_since,
                 fix_attempts: row.password_fix_attempts,
                 last_fix_at: row.password_last_fix_at,
+                match_streak: row.password_match_streak,
+                mismatch_streak: row.password_mismatch_streak,
+                fix_total: row.password_fix_total,
             },
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -938,14 +941,20 @@ impl ServerReservationRepository for PgServerReservationRepository {
         &self,
         id: ServerReservationId,
         at: DateTime<Utc>,
+        reset_after: i32,
     ) -> Result<(), DomainError> {
+        // SET expressions all read the row as it was before the UPDATE.
         sqlx::query(
             "UPDATE server_reservations SET password_checked_at = $2, password_ok = TRUE, \
-             password_mismatch_since = NULL, password_fix_attempts = 0 \
+             password_mismatch_since = NULL, password_mismatch_streak = 0, \
+             password_match_streak = LEAST(password_match_streak + 1, 1000000), \
+             password_fix_attempts = CASE WHEN password_match_streak + 1 >= $3 \
+                 THEN 0 ELSE password_fix_attempts END \
              WHERE id = $1",
         )
         .bind(id.as_uuid())
         .bind(at)
+        .bind(reset_after)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
@@ -956,27 +965,41 @@ impl ServerReservationRepository for PgServerReservationRepository {
         &self,
         id: ServerReservationId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
-            "UPDATE server_reservations SET password_checked_at = $2, \
-             password_mismatch_since = CASE WHEN password_ok IS FALSE \
-                 THEN COALESCE(password_mismatch_since, $2) ELSE $2 END, \
-             password_ok = FALSE \
-             WHERE id = $1",
+        confirm_after: i32,
+    ) -> Result<bool, DomainError> {
+        // SET expressions all read the row as it was before the UPDATE;
+        // RETURNING reads it after.
+        let row: Option<(Option<bool>,)> = sqlx::query_as(
+            "UPDATE server_reservations SET \
+             password_mismatch_streak = LEAST(password_mismatch_streak + 1, 1000000), \
+             password_match_streak = 0, \
+             password_checked_at = CASE WHEN password_mismatch_streak + 1 >= $3 \
+                 THEN $2 ELSE password_checked_at END, \
+             password_mismatch_since = CASE \
+                 WHEN password_mismatch_streak + 1 < $3 THEN password_mismatch_since \
+                 WHEN password_ok IS FALSE THEN COALESCE(password_mismatch_since, $2) \
+                 ELSE $2 END, \
+             password_ok = CASE WHEN password_mismatch_streak + 1 >= $3 \
+                 THEN FALSE ELSE password_ok END \
+             WHERE id = $1 RETURNING password_ok",
         )
         .bind(id.as_uuid())
         .bind(at)
-        .execute(&self.pool)
+        .bind(confirm_after)
+        .fetch_optional(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(matches!(row, Some((Some(false),))))
     }
 
     async fn clear_password_check(&self, id: ServerReservationId) -> Result<(), DomainError> {
         sqlx::query(
             "UPDATE server_reservations SET password_ok = NULL, \
-             password_mismatch_since = NULL \
-             WHERE id = $1 AND (password_ok IS NOT NULL OR password_mismatch_since IS NOT NULL)",
+             password_mismatch_since = NULL, password_fix_attempts = 0, \
+             password_match_streak = 0, password_mismatch_streak = 0 \
+             WHERE id = $1 AND (password_ok IS NOT NULL OR password_mismatch_since IS NOT NULL \
+               OR password_fix_attempts <> 0 OR password_match_streak <> 0 \
+               OR password_mismatch_streak <> 0)",
         )
         .bind(id.as_uuid())
         .execute(&self.pool)
@@ -991,25 +1014,29 @@ impl ServerReservationRepository for PgServerReservationRepository {
         at: DateTime<Utc>,
         not_since: DateTime<Utc>,
         max_attempts: i32,
-    ) -> Result<Option<i32>, DomainError> {
-        let attempt: Option<(i32,)> = sqlx::query_as(
+        max_total: i32,
+    ) -> Result<Option<(i32, i32)>, DomainError> {
+        let attempt: Option<(i32, i32)> = sqlx::query_as(
             "UPDATE server_reservations SET \
                  password_fix_attempts = password_fix_attempts + 1, \
+                 password_fix_total = password_fix_total + 1, \
                  password_last_fix_at = $2 \
              WHERE id = $1 AND password_ok IS FALSE \
                AND password_fix_attempts < $4 \
+               AND password_fix_total < $5 \
                AND (password_last_fix_at IS NULL OR password_last_fix_at <= $3) \
                AND status IN ('configuring','ready','live') \
-             RETURNING password_fix_attempts",
+             RETURNING password_fix_attempts, password_fix_total",
         )
         .bind(id.as_uuid())
         .bind(at)
         .bind(not_since)
         .bind(max_attempts)
+        .bind(max_total)
         .fetch_optional(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(attempt.map(|(n,)| n))
+        Ok(attempt)
     }
 
     async fn mark_password_reapplied(

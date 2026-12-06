@@ -287,27 +287,35 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
     ) -> Result<Vec<ServerReservation>, DomainError>;
 
     /// The live `sv_password` matched at `at`: verdict `ok`, any mismatch
-    /// cleared, the automatic re-apply counter reset.
+    /// cleared, the match streak extended. The consecutive re-apply counter
+    /// resets only once the streak reaches `reset_after` (the total never
+    /// resets).
     async fn record_password_match(
         &self,
         id: ServerReservationId,
         at: DateTime<Utc>,
+        reset_after: i32,
     ) -> Result<(), DomainError>;
 
-    /// The live `sv_password` did not match at `at`. A mismatch already
-    /// running keeps its `mismatch_since`.
+    /// The live `sv_password` did not match at `at`. The mismatch streak
+    /// grows; only once it reaches `confirm_after` does the verdict become
+    /// a mismatch (stamped `at`; a mismatch already running keeps its
+    /// `mismatch_since`). Returns whether the verdict is now a mismatch.
     async fn record_password_mismatch(
         &self,
         id: ServerReservationId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError>;
+        confirm_after: i32,
+    ) -> Result<bool, DomainError>;
 
-    /// Forget the verdict: the agent no longer reports the password.
+    /// Forget the verdict, the streaks and the consecutive re-apply count:
+    /// the agent no longer reports the password. The lifetime total stays.
     async fn clear_password_check(&self, id: ServerReservationId) -> Result<(), DomainError>;
 
     /// Atomically claim one automatic re-apply: only while the verdict is
-    /// a mismatch, fewer than `max_attempts` have been made, and none since
-    /// `not_since`. Returns the attempt's number (1-based), or `None` when
+    /// a mismatch, fewer than `max_attempts` have been made in a row and
+    /// fewer than `max_total` ever, and none since `not_since`. Returns the
+    /// attempt's number in the run and in total (1-based), or `None` when
     /// the claim is refused — so two racing heartbeats never both send.
     async fn claim_password_fix(
         &self,
@@ -315,7 +323,8 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
         at: DateTime<Utc>,
         not_since: DateTime<Utc>,
         max_attempts: i32,
-    ) -> Result<Option<i32>, DomainError>;
+        max_total: i32,
+    ) -> Result<Option<(i32, i32)>, DomainError>;
 
     /// Stamp a re-apply an admin sent (not counted as an automatic attempt).
     async fn mark_password_reapplied(

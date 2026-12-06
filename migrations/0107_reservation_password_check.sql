@@ -9,17 +9,28 @@
 --
 -- password_ok: NULL = never checked (or the agent cannot report it),
 -- TRUE = the live value matched at password_checked_at, FALSE = it did not.
--- password_fix_attempts counts consecutive automatic re-applies since the
--- last match; it resets to 0 when the password matches again.
+-- password_fix_attempts counts consecutive automatic re-applies; it resets to
+-- 0 only once the password has matched on 3 heartbeats in a row
+-- (password_match_streak), so a value that keeps reverting cannot earn a fresh
+-- budget every minute. password_fix_total counts every automatic re-apply on
+-- the reservation and is never reset: at 20 the portal stops for good.
+-- A mismatch only becomes the verdict on its 2nd heartbeat in a row
+-- (password_mismatch_streak), which rides out MatchZy applying its config.
 ALTER TABLE server_reservations
     ADD COLUMN password_checked_at TIMESTAMPTZ NULL,
     ADD COLUMN password_ok BOOLEAN NULL,
     ADD COLUMN password_mismatch_since TIMESTAMPTZ NULL,
     ADD COLUMN password_fix_attempts INTEGER NOT NULL DEFAULT 0,
-    ADD COLUMN password_last_fix_at TIMESTAMPTZ NULL;
+    ADD COLUMN password_last_fix_at TIMESTAMPTZ NULL,
+    ADD COLUMN password_match_streak INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN password_mismatch_streak INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN password_fix_total INTEGER NOT NULL DEFAULT 0;
 
 COMMENT ON COLUMN server_reservations.password_ok IS 'Whether the live sv_password matched connect_password at password_checked_at; NULL = unchecked/unsupported agent.';
-COMMENT ON COLUMN server_reservations.password_fix_attempts IS 'Consecutive automatic set_password re-applies since the last verified match.';
+COMMENT ON COLUMN server_reservations.password_fix_attempts IS 'Consecutive automatic set_password re-applies; reset after 3 matching heartbeats in a row.';
+COMMENT ON COLUMN server_reservations.password_match_streak IS 'Matching sv_password heartbeats in a row.';
+COMMENT ON COLUMN server_reservations.password_mismatch_streak IS 'Mismatching sv_password heartbeats in a row (verdict confirmed at 2).';
+COMMENT ON COLUMN server_reservations.password_fix_total IS 'Every automatic set_password re-apply on this reservation; never reset (hard cap 20).';
 
 -- Automatic re-applies are audited beside admin console commands, with no
 -- admin to attribute: a NULL admin_user_id is the portal itself.

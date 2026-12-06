@@ -91,6 +91,9 @@ pub struct ServerReservationRow {
     pub password_mismatch_since: Option<DateTime<Utc>>,
     pub password_fix_attempts: i32,
     pub password_last_fix_at: Option<DateTime<Utc>>,
+    pub password_match_streak: i32,
+    pub password_mismatch_streak: i32,
+    pub password_fix_total: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

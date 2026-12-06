@@ -229,10 +229,18 @@ pub struct PasswordCheck {
     pub ok: Option<bool>,
     /// When the current mismatch was first seen.
     pub mismatch_since: Option<DateTime<Utc>>,
-    /// Consecutive automatic re-applies since the last match.
+    /// Consecutive automatic re-applies; reset only once the password has
+    /// held for a few heartbeats in a row.
     pub fix_attempts: i32,
     /// When the password was last re-applied (automatically or by an admin).
     pub last_fix_at: Option<DateTime<Utc>>,
+    /// Matching heartbeats in a row.
+    pub match_streak: i32,
+    /// Mismatching heartbeats in a row (a mismatch becomes the verdict
+    /// only once this reaches the confirmation threshold).
+    pub mismatch_streak: i32,
+    /// Every automatic re-apply on the reservation; never reset.
+    pub fix_total: i32,
 }
 
 impl ServerReservation {

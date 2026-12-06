@@ -311,7 +311,8 @@ async fn handle_agent_message(
                 .on_heartbeat(server_id, &update_report, update_state)
                 .await;
             // Agent 0.4.0+: is the live sv_password the one players hold?
-            // (A failed lookup above skips the check for this heartbeat.)
+            // (A failed lookup above skips the check for this heartbeat; a
+            // heartbeat naming another MatchZy match is not judged.)
             if let Ok(reservation) = &live {
                 state
                     .password_checker
@@ -319,6 +320,7 @@ async fn handle_agent_message(
                         server_id,
                         server_name,
                         reservation.as_ref(),
+                        reported_matchzy_id,
                         &hb.sv_password_sha256,
                     )
                     .await;

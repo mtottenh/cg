@@ -178,32 +178,37 @@ pub struct ConsoleSnapshotResponse {
 pub struct PasswordCheckResponse {
     /// The reservation checked.
     pub reservation_id: String,
-    /// `ok`, `mismatch`, `unknown` (not checked yet / agent could not read
-    /// it) or `unsupported` (agent older than 0.4.0).
+    /// `ok`, `mismatch`, `unknown` (not checked yet, the agent could not
+    /// read it, or the last verdict is over 90 s old) or `unsupported`
+    /// (agent older than 0.4.0).
     pub state: PasswordCheckState,
     /// When a heartbeat last carried a verdict.
     pub checked_at: Option<String>,
     /// When the current mismatch was first seen.
     pub mismatch_since: Option<String>,
-    /// Consecutive automatic re-applies since the password last matched
-    /// (the portal stops at 5).
+    /// Consecutive automatic re-applies (the portal pauses at 5; the run
+    /// resets once the password has matched on 3 heartbeats in a row).
     pub fix_attempts: i32,
     /// When the password was last re-applied, automatically or by an admin.
     pub last_fix_at: Option<String>,
+    /// Automatic re-applies over the reservation's life; at 20 the portal
+    /// stops re-applying for good and leaves any mismatch to an admin.
+    pub fix_total: i32,
 }
 
 impl PasswordCheckResponse {
-    /// The verdict on `r`, judged with the agent's version.
+    /// The verdict on `r` as of now, judged with the agent's version.
     #[must_use]
     pub fn from_reservation(r: &ServerReservation, agent_version: Option<&str>) -> Self {
         let c = &r.password_check;
         Self {
             reservation_id: r.id.to_string(),
-            state: password_check_state(c, agent_version),
+            state: password_check_state(c, agent_version, Utc::now()),
             checked_at: c.checked_at.map(|dt| dt.to_rfc3339()),
             mismatch_since: c.mismatch_since.map(|dt| dt.to_rfc3339()),
             fix_attempts: c.fix_attempts,
             last_fix_at: c.last_fix_at.map(|dt| dt.to_rfc3339()),
+            fix_total: c.fix_total,
         }
     }
 }
@@ -1293,6 +1298,12 @@ fn agent_too_old(version: Option<&str>) -> ApiError {
 /// back), audits it as `sv_password ****`, and returns the read-back and
 /// the verdict. It re-applies the password players were given; it never
 /// rotates it.
+///
+/// Errors carry no `password_check` (the RFC 7807 body has no room for
+/// it): on a 422 from an agent that turned out not to know `set_password`
+/// nothing changed on the server, and the verdict is on the admin
+/// game-server DTO / console snapshot as before. The attempt is audited
+/// either way.
 #[utoipa::path(
     post,
     path = "/v1/admin/game-servers/{server_id}/password/reapply",
@@ -1301,7 +1312,7 @@ fn agent_too_old(version: Option<&str>) -> ApiError {
         (status = 200, description = "Re-apply sent (see applied/verified)", body = DataResponse<PasswordReapplyResponse>),
         (status = 403, description = "Missing admin.servers.manage", body = ApiError),
         (status = 404, description = "Server not found", body = ApiError),
-        (status = 409, description = "No live match reservation on the server, or agent not connected", body = ApiError),
+        (status = 409, description = "No live match reservation on the server, or the agent is not connected (or dropped while the command was sent)", body = ApiError),
         (status = 422, description = "The agent is too old to set the password (needs 0.4.0+)", body = ApiError),
     ),
     security(("bearer_auth" = [])),
@@ -1354,6 +1365,12 @@ pub async fn reapply_password(
         .await;
     if outcome.unsupported {
         return Err(agent_too_old(agent_version));
+    }
+    if outcome.agent_gone() {
+        return Err(ApiError::conflict(format!(
+            "the server's agent is not connected: {}",
+            outcome.error.as_deref().unwrap_or("no agent")
+        )));
     }
     tracing::info!(
         server_id = %id, reservation_id = %reservation.id,

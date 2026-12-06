@@ -4,17 +4,29 @@
 //! Every agent 0.4.0+ heartbeat carries the SHA-256 of the live
 //! `sv_password`. While a reservation is `configuring`/`ready`/`live` on the
 //! server, the portal compares it with the reservation's connect password
-//! and records the verdict on the reservation. On a mismatch it re-applies
-//! the password through the agent's `set_password` — at most once every
-//! [`PASSWORD_FIX_MIN_INTERVAL_SECS`], at most [`PASSWORD_FIX_MAX_ATTEMPTS`]
-//! times in a row — and then leaves the mismatch flagged for an admin, who
-//! has the same re-apply as a break-glass button in the console.
+//! and records the verdict on the reservation. A `configuring` reservation
+//! is judged only
+//! [`PASSWORD_CONFIG_GRACE_SECS`](portal_domain::services::game_server::PASSWORD_CONFIG_GRACE_SECS)
+//! after MatchZy fetched its
+//! config, and a heartbeat reporting a different MatchZy match is not
+//! judged against the reservation at all.
+//!
+//! A mismatch becomes the verdict only on its
+//! [`PASSWORD_MISMATCH_STREAK_TO_CONFIRM`]th heartbeat in a row. Then the
+//! portal re-applies the password through the agent's `set_password` — at
+//! most once every [`PASSWORD_FIX_MIN_INTERVAL_SECS`], at most
+//! [`PASSWORD_FIX_MAX_ATTEMPTS`] times in a row (the run resets only once
+//! the password has matched on [`PASSWORD_MATCH_STREAK_TO_RESET`]
+//! heartbeats in a row, ~90 s), and at most [`PASSWORD_FIX_MAX_TOTAL`]
+//! times over the reservation's life — and otherwise leaves the mismatch
+//! flagged for an admin, who has the same re-apply as a break-glass button
+//! in the console.
 //!
 //! The password, the reported hash and the expected hash are never logged,
 //! stored or returned: only the verdict is. Every re-apply is audited in
 //! `admin_server_commands` as `sv_password ****`.
 
-use crate::websocket::agent_manager::{AgentCommand, AgentConnectionManager, Reported};
+use crate::websocket::agent_manager::{AgentCommand, AgentConnectionManager, Reported, SendError};
 use chrono::{Duration, Utc};
 use portal_core::ids::{GameServerId, UserId};
 use portal_domain::entities::ServerReservation;
@@ -22,8 +34,9 @@ use portal_domain::repositories::{
     AdminServerCommandRepository, CreateAdminServerCommand, ServerReservationRepository,
 };
 use portal_domain::services::game_server::{
-    PASSWORD_FIX_MAX_ATTEMPTS, PASSWORD_FIX_MIN_INTERVAL_SECS, password_checkable,
-    password_fingerprint_matches, settable_password,
+    PASSWORD_FIX_MAX_ATTEMPTS, PASSWORD_FIX_MAX_TOTAL, PASSWORD_FIX_MIN_INTERVAL_SECS,
+    PASSWORD_MATCH_STREAK_TO_RESET, PASSWORD_MISMATCH_STREAK_TO_CONFIRM, password_checkable,
+    password_fingerprint_matches, password_judgeable, settable_password,
 };
 use portal_plugins::games::cs2::console;
 use std::sync::Arc;
@@ -38,6 +51,13 @@ const AUDIT_OUTPUT_MAX: usize = 4 * 1024;
 /// `PORTAL_GAMESERVER_PASSWORD_ENFORCE`: whether a mismatch is re-applied
 /// automatically. Default on; `false`/`0`/`no` turns it off (the check and
 /// the admin re-apply still run).
+///
+/// Production should start with it **off** (`false`) until the agent's
+/// `sv_password` echo parser has been checked against a real CS2 server:
+/// a parser that misreads the echo would report a steady mismatch, and
+/// with enforcement on the portal would re-apply the (correct) password
+/// over and over, up to [`PASSWORD_FIX_MAX_TOTAL`] times per reservation.
+/// Watch the verdicts with it off first; turn it on once they read `ok`.
 #[must_use]
 pub fn enforce_from_env() -> bool {
     std::env::var("PORTAL_GAMESERVER_PASSWORD_ENFORCE")
@@ -56,6 +76,19 @@ pub struct ReapplyOutcome {
     pub error: Option<String>,
     /// The agent does not know `set_password` (older than 0.4.0).
     pub unsupported: bool,
+    /// The command got no answer from the agent (offline, dropped, timed
+    /// out).
+    pub send_error: Option<SendError>,
+}
+
+impl ReapplyOutcome {
+    /// The agent was not there to take the command: not connected, or the
+    /// connection dropped before or while it ran.
+    #[must_use]
+    pub fn agent_gone(&self) -> bool {
+        self.send_error
+            .is_some_and(|e| e.not_delivered() || e == SendError::Disconnected)
+    }
 }
 
 /// Password verification for game-server reservations.
@@ -82,11 +115,16 @@ impl PasswordChecker {
     /// holding the server, record the verdict, and start an automatic
     /// re-apply when one is due. Never waits for the agent: the re-apply
     /// runs in its own task.
+    ///
+    /// `reported_matchzy_id` is the match MatchZy says it has loaded; when
+    /// it names a different match than the reservation's, the live password
+    /// belongs to that other match and is not judged.
     pub async fn on_heartbeat(
         &self,
         server_id: GameServerId,
         server_name: &str,
         reservation: Option<&ServerReservation>,
+        reported_matchzy_id: Option<i64>,
         reported: &Reported<String>,
     ) {
         let Some(r) = reservation.filter(|r| password_checkable(r.status)) else {
@@ -96,11 +134,15 @@ impl PasswordChecker {
         let now = Utc::now();
         match reported {
             // An agent that cannot report: forget any verdict it can no
-            // longer refresh. No re-apply — it would not know the verb.
+            // longer refresh, and the counters with it. No re-apply — it
+            // would not know the verb.
             Reported::Absent => {
-                if prior.ok.is_some()
-                    && let Err(e) = self.reservations.clear_password_check(r.id).await
-                {
+                let stale = prior.ok.is_some()
+                    || prior.mismatch_since.is_some()
+                    || prior.fix_attempts != 0
+                    || prior.match_streak != 0
+                    || prior.mismatch_streak != 0;
+                if stale && let Err(e) = self.reservations.clear_password_check(r.id).await {
                     tracing::warn!(reservation_id = %r.id, error = %e,
                         "password check not cleared");
                 }
@@ -108,9 +150,18 @@ impl PasswordChecker {
             // RCON failed or the echo did not parse: no verdict either way;
             // the last one stands with its timestamp.
             Reported::Unknown => {}
+            // MatchZy has another match loaded (a stale load, or one an
+            // admin loaded by hand): its password is not this one's.
+            Reported::Value(_) if reported_matchzy_id.is_some_and(|id| id != r.matchzy_id) => {}
+            // MatchZy has not applied this reservation's config yet.
+            Reported::Value(_) if !password_judgeable(r, now) => {}
             Reported::Value(hash) => {
                 if password_fingerprint_matches(hash, &r.connect_password) {
-                    if let Err(e) = self.reservations.record_password_match(r.id, now).await {
+                    if let Err(e) = self
+                        .reservations
+                        .record_password_match(r.id, now, PASSWORD_MATCH_STREAK_TO_RESET)
+                        .await
+                    {
                         tracing::warn!(reservation_id = %r.id, error = %e,
                             "password check not recorded");
                         return;
@@ -126,9 +177,23 @@ impl PasswordChecker {
                     return;
                 }
 
-                if let Err(e) = self.reservations.record_password_mismatch(r.id, now).await {
-                    tracing::warn!(reservation_id = %r.id, error = %e,
-                        "password check not recorded");
+                let confirmed = match self
+                    .reservations
+                    .record_password_mismatch(r.id, now, PASSWORD_MISMATCH_STREAK_TO_CONFIRM)
+                    .await
+                {
+                    Ok(confirmed) => confirmed,
+                    Err(e) => {
+                        tracing::warn!(reservation_id = %r.id, error = %e,
+                            "password check not recorded");
+                        return;
+                    }
+                };
+                // One stray reading is not a verdict: wait for the next
+                // heartbeat to agree before warning or re-applying.
+                if !confirmed {
+                    tracing::debug!(reservation_id = %r.id, server_id = %server_id,
+                        "sv_password mismatch seen once; waiting for the next heartbeat");
                     return;
                 }
                 if prior.ok != Some(false) {
@@ -156,9 +221,15 @@ impl PasswordChecker {
         now: chrono::DateTime<Utc>,
     ) {
         let not_since = now - Duration::seconds(PASSWORD_FIX_MIN_INTERVAL_SECS);
-        let attempt = match self
+        let (attempt, total) = match self
             .reservations
-            .claim_password_fix(r.id, now, not_since, PASSWORD_FIX_MAX_ATTEMPTS)
+            .claim_password_fix(
+                r.id,
+                now,
+                not_since,
+                PASSWORD_FIX_MAX_ATTEMPTS,
+                PASSWORD_FIX_MAX_TOTAL,
+            )
             .await
         {
             Ok(Some(n)) => n,
@@ -179,6 +250,7 @@ impl PasswordChecker {
                     reservation_id = %reservation.id, server_id = %server_id,
                     server = %server_name, match_id = %reservation.match_id,
                     attempt, max_attempts = PASSWORD_FIX_MAX_ATTEMPTS,
+                    total, max_total = PASSWORD_FIX_MAX_TOTAL,
                     verified = ?outcome.verified,
                     "sv_password re-applied automatically"
                 );
@@ -190,7 +262,17 @@ impl PasswordChecker {
                     "automatic sv_password re-apply failed"
                 );
             }
-            if attempt >= PASSWORD_FIX_MAX_ATTEMPTS && outcome.verified != Some(true) {
+            if total >= PASSWORD_FIX_MAX_TOTAL {
+                tracing::warn!(
+                    reservation_id = %reservation.id, server_id = %server_id,
+                    server = %server_name, match_id = %reservation.match_id,
+                    total, max_total = PASSWORD_FIX_MAX_TOTAL,
+                    "sv_password automatic re-apply cap reached: the password keeps \
+                     reverting, so the portal will not re-apply it again for this \
+                     reservation; any mismatch stays flagged for an admin \
+                     (console: Re-apply match password)"
+                );
+            } else if attempt >= PASSWORD_FIX_MAX_ATTEMPTS && outcome.verified != Some(true) {
                 tracing::warn!(
                     reservation_id = %reservation.id, server_id = %server_id,
                     server = %server_name, match_id = %reservation.match_id,
@@ -220,6 +302,7 @@ impl PasswordChecker {
                 verified: None,
                 error: Some("the reservation's password has characters the agent refuses".into()),
                 unsupported: false,
+                send_error: None,
             }
         };
 
@@ -242,11 +325,12 @@ impl PasswordChecker {
             tracing::error!(server_id = %server_id, error = %e, "set_password audit row not written");
         }
 
-        // Automatic attempts were stamped when claimed, and only a heartbeat
-        // confirms their verdict (and resets the counter), so a read-back
-        // that is reverted again before the next heartbeat still counts.
-        // An admin's re-apply is stamped here, and its verified read-back
-        // stands as a verdict at once.
+        // Automatic attempts were stamped when claimed, and only heartbeats
+        // confirm their verdict (and, after a streak, reset the run), so a
+        // read-back that is reverted again before the next heartbeat still
+        // counts. An admin's re-apply is stamped here, and its verified
+        // read-back stands as a verdict at once and resets the run (not
+        // the lifetime total).
         if outcome.applied && admin.is_some() {
             let now = Utc::now();
             let mut stamped = self
@@ -256,7 +340,7 @@ impl PasswordChecker {
             if stamped.is_ok() && outcome.verified == Some(true) {
                 stamped = self
                     .reservations
-                    .record_password_match(reservation.id, now)
+                    .record_password_match(reservation.id, now, 1)
                     .await;
             }
             if let Err(e) = stamped {
@@ -289,6 +373,7 @@ impl PasswordChecker {
                     verified,
                     error: None,
                     unsupported: false,
+                    send_error: None,
                 }
             }
             Ok(outcome) => {
@@ -302,6 +387,7 @@ impl PasswordChecker {
                     verified: None,
                     error: Some(mask(&reason, password)),
                     unsupported,
+                    send_error: None,
                 }
             }
             Err(e) => ReapplyOutcome {
@@ -309,6 +395,7 @@ impl PasswordChecker {
                 verified: None,
                 error: Some(e.to_string()),
                 unsupported: false,
+                send_error: None,
             },
         }
     }
@@ -316,7 +403,28 @@ impl PasswordChecker {
 
 #[cfg(test)]
 mod tests {
-    use super::mask;
+    use super::{ReapplyOutcome, SendError, mask};
+
+    #[test]
+    fn only_an_absent_agent_is_agent_gone() {
+        let with = |e: Option<SendError>| ReapplyOutcome {
+            applied: false,
+            verified: None,
+            error: None,
+            unsupported: false,
+            send_error: e,
+        };
+        for e in [
+            SendError::NotConnected,
+            SendError::NotSent,
+            SendError::Disconnected,
+        ] {
+            assert!(with(Some(e)).agent_gone(), "{e:?}");
+        }
+        // A timeout: the agent is there, the outcome unknown.
+        assert!(!with(Some(SendError::TimedOut)).agent_gone());
+        assert!(!with(None).agent_gone());
+    }
 
     #[test]
     fn mask_hides_every_occurrence() {

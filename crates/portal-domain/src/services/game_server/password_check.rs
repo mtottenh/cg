@@ -34,6 +34,9 @@ pub const PASSWORD_MATCH_STREAK_TO_RESET: i32 = 3;
 /// (and is logged and re-applied): one stray reading — MatchZy still
 /// applying its config, a map change in flight — is not acted on.
 pub const PASSWORD_MISMATCH_STREAK_TO_CONFIRM: i32 = 2;
+/// Mismatch readings further apart than this (2.5 heartbeats) are not "in
+/// a row": the streak starts again from the later one.
+pub const PASSWORD_MISMATCH_STREAK_WINDOW_SECS: i64 = 75;
 /// Seconds after MatchZy fetched the match config before it is judged.
 ///
 /// `load_match` is acknowledged before MatchZy has fetched and

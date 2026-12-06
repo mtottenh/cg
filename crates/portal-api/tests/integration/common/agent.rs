@@ -28,6 +28,10 @@ pub type FrameScript = Arc<dyn Fn(&Value) -> (bool, String) + Send + Sync>;
 /// command went out and no answer will ever come back.
 pub const DROP_CONNECTION: &str = "__drop_connection__";
 
+/// A script answering this keeps the socket open but never replies: the
+/// command went out and the portal times out waiting.
+pub const NO_REPLY: &str = "__no_reply__";
+
 /// The job id [`update_script`] reports for jobs the "agent" starts itself
 /// (`update_check`, the `repair-config` behind `set_matchzy_overrides`).
 pub const AGENT_JOB_ID: &str = "0193a5b0-7c1e-7000-8000-00000000a6e7";
@@ -177,6 +181,9 @@ impl FakeAgent {
                             let (ok, output) = script(&frame);
                             if output == DROP_CONNECTION {
                                 break;
+                            }
+                            if output == NO_REPLY {
+                                continue;
                             }
                             let reply = if ok {
                                 json!({ "id": frame["id"], "ok": true, "output": output })

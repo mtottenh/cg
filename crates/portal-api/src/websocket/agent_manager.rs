@@ -455,6 +455,16 @@ impl AgentSession {
     }
 }
 
+impl Drop for AgentSession {
+    /// The socket is gone: fail every command still waiting on it with
+    /// [`SendError::Disconnected`] at once, rather than letting each run
+    /// out its [`COMMAND_TIMEOUT`] (the senders' map outlives the session
+    /// while a waiter holds it).
+    fn drop(&mut self) {
+        self.pending.clear();
+    }
+}
+
 /// Manages all connected agents, keyed by game server id.
 #[derive(Default)]
 pub struct AgentConnectionManager {

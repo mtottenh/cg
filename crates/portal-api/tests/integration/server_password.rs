@@ -6,7 +6,7 @@
 //! The "server" is a [`FakeAgent`] connected over the dev-auth WebSocket.
 
 use crate::common::TestApp;
-use crate::common::agent::{DROP_CONNECTION, FakeAgent, Script, wait_for};
+use crate::common::agent::{DROP_CONNECTION, FakeAgent, NO_REPLY, Script, wait_for};
 use crate::tournaments::create_tournament_with_matches;
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
@@ -932,10 +932,7 @@ async fn test_a_stale_verdict_reads_unknown() {
 }
 
 #[tokio::test]
-async fn test_reapply_the_agent_never_answers_is_reported_not_a_conflict() {
-    // The agent took the frame and went silent: whether it ran is unknown,
-    // so this is not "agent not connected" (409, see `agent_gone` unit
-    // tests) but a 200 with applied=false and the timeout as the error.
+async fn test_reapply_to_an_agent_that_drops_is_a_conflict() {
     let mut app = TestApp::new_with_agent_dev_auth().await;
     let state = AppState::new(app.pool().clone(), "test-jwt-secret").await;
     let server_id = create_server(&app, "Password drop").await;
@@ -946,15 +943,21 @@ async fn test_reapply_the_agent_never_answers_is_reported_not_a_conflict() {
     let agent = connect_agent(&mut app, &server_id, script, "0.4.0").await;
     reserve(&app, &state, &server_id, "pw-drop", ReservationStatus::Live).await;
 
+    let started = std::time::Instant::now();
     let response = app
         .post_auth(&format!(
             "/v1/admin/game-servers/{server_id}/password/reapply"
         ))
         .await;
-    response.assert_status(StatusCode::OK);
+    response.assert_status(StatusCode::CONFLICT);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "a dropped socket fails at once, not at the command timeout"
+    );
     let body: Value = response.json();
-    assert_eq!(body["data"]["applied"], false, "{body}");
-    assert!(body["data"]["error"].is_string(), "{body}");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("not connected"), "{body}");
+    assert!(detail.contains("disconnected"), "{body}");
     assert_no_secret(&body);
     // Audited all the same.
     let rows = history(&app, &server_id).await;
@@ -963,6 +966,173 @@ async fn test_reapply_the_agent_never_answers_is_reported_not_a_conflict() {
         .find(|r| r["kind"] == "set_password")
         .expect("audited");
     assert_eq!(row["ok"], false);
+
+    agent.close().await;
+}
+
+#[tokio::test]
+async fn test_reapply_the_agent_never_answers_is_reported_not_a_conflict() {
+    // The agent took the frame and went silent: whether it ran is unknown,
+    // so this is not "agent not connected" but a 200 with applied=false
+    // and the timeout as the error.
+    let mut app = TestApp::new_with_agent_dev_auth().await;
+    let state = AppState::new(app.pool().clone(), "test-jwt-secret").await;
+    let server_id = create_server(&app, "Password silent").await;
+    let script: Script = Arc::new(|line: &str| match line {
+        "set_password" => (true, NO_REPLY.to_string()),
+        other => (true, format!("ran: {other}")),
+    });
+    let agent = connect_agent(&mut app, &server_id, script, "0.4.0").await;
+    reserve(
+        &app,
+        &state,
+        &server_id,
+        "pw-silent",
+        ReservationStatus::Live,
+    )
+    .await;
+
+    let response = app
+        .post_auth(&format!(
+            "/v1/admin/game-servers/{server_id}/password/reapply"
+        ))
+        .await;
+    response.assert_status(StatusCode::OK);
+    let body: Value = response.json();
+    assert_eq!(body["data"]["applied"], false, "{body}");
+    assert!(
+        body["data"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("did not answer"),
+        "{body}"
+    );
+    assert_no_secret(&body);
+    let rows = history(&app, &server_id).await;
+    let row = rows
+        .iter()
+        .find(|r| r["kind"] == "set_password")
+        .expect("audited");
+    assert_eq!(row["ok"], false);
+    assert_eq!(agent.commands("set_password").len(), 1);
+
+    agent.close().await;
+}
+
+#[tokio::test]
+async fn test_no_match_loaded_is_judged_but_not_re_applied() {
+    let mut app = TestApp::new_with_agent_dev_auth().await;
+    let state = AppState::new(app.pool().clone(), "test-jwt-secret").await;
+    let server_id = create_server(&app, "Password no match").await;
+    let agent = connect_agent(&mut app, &server_id, agent_040_script(), "0.4.0").await;
+    let r = reserve(
+        &app,
+        &state,
+        &server_id,
+        "pw-nomatch",
+        ReservationStatus::Live,
+    )
+    .await;
+
+    // Restarted mid-reservation: MatchZy reports -1, the box default is
+    // live. Judged (a mismatch), but set_password cannot help.
+    heartbeat_for_match(&agent, "0.4.0", -1, &sha256_hex("box-default")).await;
+    heartbeat_for_match(&agent, "0.4.0", -1, &sha256_hex("box-default")).await;
+    barrier(&app, &agent, &server_id, "0.4.1").await;
+    settle().await;
+    let r = reload(&state, &r).await;
+    assert_eq!(r.password_check.ok, Some(false));
+    assert!(r.password_check.mismatch_since.is_some());
+    assert!(agent.commands("set_password").is_empty(), "no re-apply");
+    assert_eq!(r.password_check.fix_total, 0);
+
+    // 0 reads the same; a match with no match loaded is still ok.
+    heartbeat_for_match(&agent, "0.4.0", 0, &sha256_hex(PASSWORD)).await;
+    barrier(&app, &agent, &server_id, "0.4.2").await;
+    let r = reload(&state, &r).await;
+    assert_eq!(r.password_check.ok, Some(true));
+    heartbeat_for_match(&agent, "0.4.0", 0, &sha256_hex("box-default")).await;
+    heartbeat_for_match(&agent, "0.4.0", 0, &sha256_hex("box-default")).await;
+    barrier(&app, &agent, &server_id, "0.4.3").await;
+    settle().await;
+    assert_eq!(reload(&state, &r).await.password_check.ok, Some(false));
+    assert!(agent.commands("set_password").is_empty());
+
+    agent.close().await;
+}
+
+#[tokio::test]
+async fn test_mismatch_readings_far_apart_do_not_confirm() {
+    let mut app = TestApp::new_with_agent_dev_auth().await;
+    let state = AppState::new(app.pool().clone(), "test-jwt-secret").await;
+    let server_id = create_server(&app, "Password far apart").await;
+    let agent = connect_agent(&mut app, &server_id, agent_040_script(), "0.4.0").await;
+    let r = reserve(
+        &app,
+        &state,
+        &server_id,
+        "pw-apart",
+        ReservationStatus::Live,
+    )
+    .await;
+    let default_pw = sha256_hex("box-default");
+
+    heartbeat(&agent, "0.4.0", Some(json!(default_pw))).await;
+    barrier(&app, &agent, &server_id, "0.4.1").await;
+    // The last reading was 100 s ago (RCON down since, say).
+    sql(
+        &app,
+        &r,
+        "password_mismatch_seen_at = NOW() - INTERVAL '100 seconds', \
+         password_mismatch_armed_at = NOW() - INTERVAL '100 seconds'",
+    )
+    .await;
+    heartbeat(&agent, "0.4.0", Some(json!(default_pw))).await;
+    barrier(&app, &agent, &server_id, "0.4.2").await;
+    settle().await;
+    let r = reload(&state, &r).await;
+    assert!(r.password_check.ok.is_none(), "not in a row: unconfirmed");
+    assert_eq!(r.password_check.mismatch_streak, 1, "streak restarted");
+    assert!(agent.commands("set_password").is_empty());
+
+    agent.close().await;
+}
+
+#[tokio::test]
+async fn test_a_confirmed_mismatch_dates_from_its_first_reading() {
+    let mut app = TestApp::new_with_agent_dev_auth().await;
+    let state = AppState::new(app.pool().clone(), "test-jwt-secret").await;
+    let server_id = create_server(&app, "Password first seen").await;
+    let agent = connect_agent(&mut app, &server_id, agent_040_script(), "0.4.0").await;
+    let r = reserve(
+        &app,
+        &state,
+        &server_id,
+        "pw-first",
+        ReservationStatus::Live,
+    )
+    .await;
+    let default_pw = sha256_hex("box-default");
+
+    heartbeat(&agent, "0.4.0", Some(json!(default_pw))).await;
+    barrier(&app, &agent, &server_id, "0.4.1").await;
+    // Pretend that first reading was 30 s ago.
+    sql(
+        &app,
+        &r,
+        "password_mismatch_seen_at = NOW() - INTERVAL '30 seconds', \
+         password_mismatch_armed_at = NOW() - INTERVAL '30 seconds'",
+    )
+    .await;
+    let r = heartbeat_judged(&agent, &state, &r, &default_pw).await;
+    assert_eq!(r.password_check.ok, Some(false));
+    let since = r.password_check.mismatch_since.unwrap();
+    let checked = r.password_check.checked_at.unwrap();
+    let lag = checked - since;
+    assert!(
+        lag >= Duration::seconds(29) && lag <= Duration::seconds(40),
+        "mismatch_since is the first reading: {lag}"
+    );
 
     agent.close().await;
 }

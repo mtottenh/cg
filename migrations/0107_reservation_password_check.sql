@@ -15,7 +15,10 @@
 -- budget every minute. password_fix_total counts every automatic re-apply on
 -- the reservation and is never reset: at 20 the portal stops for good.
 -- A mismatch only becomes the verdict on its 2nd heartbeat in a row
--- (password_mismatch_streak), which rides out MatchZy applying its config.
+-- (password_mismatch_streak), which rides out MatchZy applying its config;
+-- readings more than 75 s apart do not count as in a row
+-- (password_mismatch_seen_at). password_mismatch_armed_at is the first
+-- reading of the current streak: the confirmed mismatch dates from it.
 ALTER TABLE server_reservations
     ADD COLUMN password_checked_at TIMESTAMPTZ NULL,
     ADD COLUMN password_ok BOOLEAN NULL,
@@ -24,7 +27,9 @@ ALTER TABLE server_reservations
     ADD COLUMN password_last_fix_at TIMESTAMPTZ NULL,
     ADD COLUMN password_match_streak INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN password_mismatch_streak INTEGER NOT NULL DEFAULT 0,
-    ADD COLUMN password_fix_total INTEGER NOT NULL DEFAULT 0;
+    ADD COLUMN password_fix_total INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN password_mismatch_armed_at TIMESTAMPTZ NULL,
+    ADD COLUMN password_mismatch_seen_at TIMESTAMPTZ NULL;
 
 COMMENT ON COLUMN server_reservations.password_ok IS 'Whether the live sv_password matched connect_password at password_checked_at; NULL = unchecked/unsupported agent.';
 COMMENT ON COLUMN server_reservations.password_fix_attempts IS 'Consecutive automatic set_password re-applies; reset after 3 matching heartbeats in a row.';

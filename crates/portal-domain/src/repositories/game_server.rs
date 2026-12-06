@@ -298,14 +298,17 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
     ) -> Result<(), DomainError>;
 
     /// The live `sv_password` did not match at `at`. The mismatch streak
-    /// grows; only once it reaches `confirm_after` does the verdict become
-    /// a mismatch (stamped `at`; a mismatch already running keeps its
+    /// grows when the previous mismatch reading was at or after
+    /// `streak_since`, else starts again at 1. Only once it reaches
+    /// `confirm_after` does the verdict become a mismatch, dated from the
+    /// streak's first reading (a mismatch already running keeps its
     /// `mismatch_since`). Returns whether the verdict is now a mismatch.
     async fn record_password_mismatch(
         &self,
         id: ServerReservationId,
         at: DateTime<Utc>,
         confirm_after: i32,
+        streak_since: DateTime<Utc>,
     ) -> Result<bool, DomainError>;
 
     /// Forget the verdict, the streaks and the consecutive re-apply count:

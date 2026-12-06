@@ -966,26 +966,37 @@ impl ServerReservationRepository for PgServerReservationRepository {
         id: ServerReservationId,
         at: DateTime<Utc>,
         confirm_after: i32,
+        streak_since: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
-        // SET expressions all read the row as it was before the UPDATE;
-        // RETURNING reads it after.
+        // `c` is the streak after this reading: continued when the last
+        // mismatch reading is recent enough, else restarted here. SET
+        // expressions read `r` as it was before the UPDATE; RETURNING
+        // reads it after.
         let row: Option<(Option<bool>,)> = sqlx::query_as(
-            "UPDATE server_reservations SET \
-             password_mismatch_streak = LEAST(password_mismatch_streak + 1, 1000000), \
+            "UPDATE server_reservations r SET \
+             password_mismatch_streak = c.streak, \
+             password_mismatch_armed_at = c.armed, \
+             password_mismatch_seen_at = $2, \
              password_match_streak = 0, \
-             password_checked_at = CASE WHEN password_mismatch_streak + 1 >= $3 \
-                 THEN $2 ELSE password_checked_at END, \
+             password_checked_at = CASE WHEN c.streak >= $3 \
+                 THEN $2 ELSE r.password_checked_at END, \
              password_mismatch_since = CASE \
-                 WHEN password_mismatch_streak + 1 < $3 THEN password_mismatch_since \
-                 WHEN password_ok IS FALSE THEN COALESCE(password_mismatch_since, $2) \
-                 ELSE $2 END, \
-             password_ok = CASE WHEN password_mismatch_streak + 1 >= $3 \
-                 THEN FALSE ELSE password_ok END \
-             WHERE id = $1 RETURNING password_ok",
+                 WHEN c.streak < $3 THEN r.password_mismatch_since \
+                 WHEN r.password_ok IS FALSE THEN COALESCE(r.password_mismatch_since, c.armed) \
+                 ELSE c.armed END, \
+             password_ok = CASE WHEN c.streak >= $3 THEN FALSE ELSE r.password_ok END \
+             FROM (SELECT id, \
+                 CASE WHEN password_mismatch_streak > 0 AND password_mismatch_seen_at >= $4 \
+                     THEN LEAST(password_mismatch_streak + 1, 1000000) ELSE 1 END AS streak, \
+                 CASE WHEN password_mismatch_streak > 0 AND password_mismatch_seen_at >= $4 \
+                     THEN COALESCE(password_mismatch_armed_at, $2) ELSE $2 END AS armed \
+                 FROM server_reservations WHERE id = $1) c \
+             WHERE r.id = c.id RETURNING r.password_ok",
         )
         .bind(id.as_uuid())
         .bind(at)
         .bind(confirm_after)
+        .bind(streak_since)
         .fetch_optional(&self.pool)
         .await
         .map_err(internal)?;

@@ -9,10 +9,14 @@
 //! [`PASSWORD_CONFIG_GRACE_SECS`](portal_domain::services::game_server::PASSWORD_CONFIG_GRACE_SECS)
 //! after MatchZy fetched its
 //! config, and a heartbeat reporting a different MatchZy match is not
-//! judged against the reservation at all.
+//! judged against the reservation at all. A matchid of -1 or 0 (MatchZy
+//! has no match loaded, e.g. after a server restart) is judged but never
+//! re-applied: only reloading the match helps then.
 //!
 //! A mismatch becomes the verdict only on its
-//! [`PASSWORD_MISMATCH_STREAK_TO_CONFIRM`]th heartbeat in a row. Then the
+//! [`PASSWORD_MISMATCH_STREAK_TO_CONFIRM`]th heartbeat in a row (readings
+//! more than [`PASSWORD_MISMATCH_STREAK_WINDOW_SECS`] apart start the streak
+//! again), dated from the streak's first reading. Then the
 //! portal re-applies the password through the agent's `set_password` — at
 //! most once every [`PASSWORD_FIX_MIN_INTERVAL_SECS`], at most
 //! [`PASSWORD_FIX_MAX_ATTEMPTS`] times in a row (the run resets only once
@@ -35,8 +39,9 @@ use portal_domain::repositories::{
 };
 use portal_domain::services::game_server::{
     PASSWORD_FIX_MAX_ATTEMPTS, PASSWORD_FIX_MAX_TOTAL, PASSWORD_FIX_MIN_INTERVAL_SECS,
-    PASSWORD_MATCH_STREAK_TO_RESET, PASSWORD_MISMATCH_STREAK_TO_CONFIRM, password_checkable,
-    password_fingerprint_matches, password_judgeable, settable_password,
+    PASSWORD_MATCH_STREAK_TO_RESET, PASSWORD_MISMATCH_STREAK_TO_CONFIRM,
+    PASSWORD_MISMATCH_STREAK_WINDOW_SECS, password_checkable, password_fingerprint_matches,
+    password_judgeable, settable_password,
 };
 use portal_plugins::games::cs2::console;
 use std::sync::Arc;
@@ -152,7 +157,8 @@ impl PasswordChecker {
             Reported::Unknown => {}
             // MatchZy has another match loaded (a stale load, or one an
             // admin loaded by hand): its password is not this one's.
-            Reported::Value(_) if reported_matchzy_id.is_some_and(|id| id != r.matchzy_id) => {}
+            Reported::Value(_)
+                if reported_matchzy_id.is_some_and(|id| id > 0 && id != r.matchzy_id) => {}
             // MatchZy has not applied this reservation's config yet.
             Reported::Value(_) if !password_judgeable(r, now) => {}
             Reported::Value(hash) => {
@@ -179,7 +185,12 @@ impl PasswordChecker {
 
                 let confirmed = match self
                     .reservations
-                    .record_password_mismatch(r.id, now, PASSWORD_MISMATCH_STREAK_TO_CONFIRM)
+                    .record_password_mismatch(
+                        r.id,
+                        now,
+                        PASSWORD_MISMATCH_STREAK_TO_CONFIRM,
+                        now - Duration::seconds(PASSWORD_MISMATCH_STREAK_WINDOW_SECS),
+                    )
                     .await
                 {
                     Ok(confirmed) => confirmed,
@@ -196,16 +207,30 @@ impl PasswordChecker {
                         "sv_password mismatch seen once; waiting for the next heartbeat");
                     return;
                 }
+                // MatchZy reports a matchid of -1 (or 0) with no match
+                // loaded — e.g. the server restarted mid-reservation. The
+                // mismatch is real and is recorded, but re-applying the
+                // password cannot help: the match needs loading again.
+                let no_match_loaded = reported_matchzy_id.is_some_and(|id| id <= 0);
                 if prior.ok != Some(false) {
                     tracing::warn!(
                         reservation_id = %r.id, server_id = %server_id,
                         server = %server_name, match_id = %r.match_id,
                         previous = if prior.ok.is_some() { "ok" } else { "unknown" },
                         enforce = self.enforce,
+                        match_loaded = !no_match_loaded,
                         "sv_password MISMATCH: the live password is not the one players were given"
                     );
+                    if no_match_loaded {
+                        tracing::warn!(
+                            reservation_id = %r.id, server_id = %server_id,
+                            server = %server_name, match_id = %r.match_id,
+                            "MatchZy has no match loaded on a server holding a reservation; \
+                             not re-applying the password (the match needs reloading)"
+                        );
+                    }
                 }
-                if self.enforce {
+                if self.enforce && !no_match_loaded {
                     self.maybe_fix(server_id, server_name, r, now).await;
                 }
             }
@@ -262,14 +287,25 @@ impl PasswordChecker {
                     "automatic sv_password re-apply failed"
                 );
             }
-            if total >= PASSWORD_FIX_MAX_TOTAL {
+            if total >= PASSWORD_FIX_MAX_TOTAL && outcome.verified == Some(true) {
                 tracing::warn!(
                     reservation_id = %reservation.id, server_id = %server_id,
                     server = %server_name, match_id = %reservation.match_id,
                     total, max_total = PASSWORD_FIX_MAX_TOTAL,
-                    "sv_password automatic re-apply cap reached: the password keeps \
-                     reverting, so the portal will not re-apply it again for this \
-                     reservation; any mismatch stays flagged for an admin \
+                    "sv_password automatic re-apply cap reached: this last re-apply \
+                     verified, but the portal will not re-apply automatically again \
+                     for this reservation; a later mismatch stays flagged for an admin \
+                     (console: Re-apply match password)"
+                );
+            } else if total >= PASSWORD_FIX_MAX_TOTAL {
+                tracing::warn!(
+                    reservation_id = %reservation.id, server_id = %server_id,
+                    server = %server_name, match_id = %reservation.match_id,
+                    total, max_total = PASSWORD_FIX_MAX_TOTAL,
+                    verified = ?outcome.verified,
+                    "sv_password automatic re-apply cap reached and the last re-apply \
+                     was not verified: the portal will not re-apply it again for this \
+                     reservation; the mismatch stays flagged for an admin \
                      (console: Re-apply match password)"
                 );
             } else if attempt >= PASSWORD_FIX_MAX_ATTEMPTS && outcome.verified != Some(true) {
@@ -395,7 +431,7 @@ impl PasswordChecker {
                 verified: None,
                 error: Some(e.to_string()),
                 unsupported: false,
-                send_error: None,
+                send_error: Some(e),
             },
         }
     }

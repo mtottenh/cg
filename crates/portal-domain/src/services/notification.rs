@@ -9,13 +9,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use portal_core::errors::DomainError;
 use portal_core::ids::{
-    DisputeId, NotificationId, ResultClaimId, ScheduleProposalId, TournamentId, TournamentMatchId,
-    TournamentRegistrationId, UserId, VetoSessionId,
+    DisputeId, NotificationDeliveryId, NotificationId, ResultClaimId, ScheduleProposalId,
+    TournamentId, TournamentMatchId, TournamentRegistrationId, UserId, VetoSessionId,
 };
 use tracing::warn;
 
 use crate::entities::notification::{
-    Audience, MatchNotificationContext, NewNotification, Notification, NotificationKind,
+    Audience, ChannelPostPayload, DeliveryStatus, DeliveryTargetKind, MatchNotificationContext,
+    NewDelivery, NewNotification, Notification, NotificationDelivery, NotificationKind,
     TournamentNotificationSettings,
 };
 use crate::repositories::NotificationRepository;
@@ -100,6 +101,37 @@ pub enum NotificationEvent {
     },
     /// An organiser reset the match to be played again.
     MatchReset { match_id: TournamentMatchId },
+    /// A map went live on the game server. For the channel only.
+    MatchLive {
+        match_id: TournamentMatchId,
+        /// The server reservation that reported it. Part of the channel's
+        /// key: a reset match replayed on a new server is posted again, a
+        /// late or repeated report from the same reservation is not.
+        reservation_id: uuid::Uuid,
+        game_number: i32,
+        map: Option<String>,
+    },
+    /// A map finished; the scores are participant 1's and participant 2's
+    /// rounds. For the channel only.
+    MapResult {
+        match_id: TournamentMatchId,
+        /// The reporting reservation (see `MatchLive`).
+        reservation_id: uuid::Uuid,
+        game_number: i32,
+        map: Option<String>,
+        participant1_score: i32,
+        participant2_score: i32,
+    },
+    /// The game server reported the series over; the scores are maps won.
+    /// For the channel only (the teams get `ResultToConfirm`).
+    MatchFinished {
+        match_id: TournamentMatchId,
+        /// The reporting reservation (see `MatchLive`).
+        reservation_id: uuid::Uuid,
+        winner: TournamentRegistrationId,
+        participant1_score: i32,
+        participant2_score: i32,
+    },
 }
 
 impl NotificationEvent {
@@ -121,20 +153,12 @@ impl NotificationEvent {
             | Self::ResultToConfirm { match_id, .. }
             | Self::ResultFinal { match_id }
             | Self::DisputeRuled { match_id, .. }
+            | Self::MatchLive { match_id, .. }
+            | Self::MapResult { match_id, .. }
+            | Self::MatchFinished { match_id, .. }
             | Self::MatchReset { match_id } => *match_id,
         }
     }
-}
-
-/// What to post to the tournament's Discord channel, if it has one.
-#[derive(Debug, Clone)]
-pub struct DiscordPost {
-    pub tournament_id: TournamentId,
-    pub tournament_name: String,
-    pub title: String,
-    pub body: String,
-    /// SPA path; the API prefixes its public URL.
-    pub link: String,
 }
 
 /// Everything a notification says, before recipients are resolved.
@@ -143,6 +167,9 @@ struct Draft {
     title: String,
     body: String,
     dedupe_key: String,
+    /// The channel's own key when it differs from `dedupe_key`: two events
+    /// that tell the channel the same thing share one.
+    channel_key: Option<String>,
     recipients: Vec<TournamentRegistrationId>,
     audience: Audience,
 }
@@ -196,63 +223,99 @@ impl<R: NotificationRepository> NotificationService<R> {
         &self.repo
     }
 
-    /// Record the event for everyone it concerns.
+    /// Record the event for everyone it concerns, and queue it for the
+    /// tournament's Discord channel when it goes there and the channel is
+    /// on.
     ///
-    /// Returns what to post to Discord when the event is one that goes there
-    /// and at least one person was newly notified (a repeat of an event that
-    /// was already announced posts nothing). Never fails: errors are logged.
-    pub async fn notify(&self, event: NotificationEvent) -> Option<DiscordPost> {
+    /// Returns whether a channel delivery was queued (the caller nudges the
+    /// delivery worker). A repeat of an event queues nothing: the outbox
+    /// keeps one delivery per channel and key. Never fails: errors are
+    /// logged.
+    pub async fn notify(&self, event: NotificationEvent) -> bool {
         match self.try_notify(&event).await {
-            Ok(post) => post,
+            Ok(queued) => queued,
             Err(e) => {
                 warn!(match_id = %event.match_id(), error = %e, "notification not recorded");
-                None
+                false
             }
         }
     }
 
-    async fn try_notify(
-        &self,
-        event: &NotificationEvent,
-    ) -> Result<Option<DiscordPost>, DomainError> {
+    async fn try_notify(&self, event: &NotificationEvent) -> Result<bool, DomainError> {
         let Some(ctx) = self.repo.match_context(event.match_id()).await? else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(draft) = draft(event, &ctx) else {
-            return Ok(None);
+            return Ok(false);
         };
-        let users = self
+        // The channel is told whether or not anybody is notified in the
+        // app: a side with no members to notify, or an event that is for the
+        // channel alone, must not silence it.
+        let users = if draft.kind.channel_only() {
+            Vec::new()
+        } else {
+            self.repo
+                .recipients(&draft.recipients, draft.audience)
+                .await?
+        };
+        if !users.is_empty() {
+            let new = NewNotification {
+                kind: draft.kind,
+                title: draft.title.clone(),
+                body: draft.body.clone(),
+                link: Some(ctx.link()),
+                tournament_id: Some(ctx.tournament_id),
+                match_id: Some(ctx.match_id),
+                dedupe_key: Some(draft.dedupe_key.clone()),
+            };
+            // Written independently of the channel delivery below: a crash
+            // between the two is healed by the next repeat of the event,
+            // because both are deduplicated on their own keys.
+            self.repo.insert_for_users(&users, &new).await?;
+        }
+        if !draft.kind.goes_to_discord() {
+            return Ok(false);
+        }
+        self.queue_channel_post(&ctx, draft).await
+    }
+
+    /// Queue `draft` for the tournament's channel if one is connected and
+    /// posting is on. Events while posting is off are not kept for later.
+    async fn queue_channel_post(
+        &self,
+        ctx: &MatchNotificationContext,
+        draft: Draft,
+    ) -> Result<bool, DomainError> {
+        let on = self
             .repo
-            .recipients(&draft.recipients, draft.audience)
-            .await?;
-        if users.is_empty() {
-            return Ok(None);
+            .get_settings(ctx.tournament_id)
+            .await?
+            .is_some_and(|s| s.discord_enabled && s.has_webhook());
+        if !on {
+            return Ok(false);
         }
-        let new = NewNotification {
-            kind: draft.kind,
-            title: draft.title.clone(),
-            body: draft.body.clone(),
-            link: Some(ctx.link()),
-            tournament_id: Some(ctx.tournament_id),
-            match_id: Some(ctx.match_id),
-            dedupe_key: Some(draft.dedupe_key),
-        };
-        let written = self.repo.insert_for_users(&users, &new).await?;
-        if written.is_empty() || !draft.kind.goes_to_discord() {
-            return Ok(None);
-        }
-        Ok(Some(DiscordPost {
-            tournament_id: ctx.tournament_id,
+        let payload = ChannelPostPayload {
             tournament_name: ctx.tournament_name.clone(),
             title: draft.title,
             body: draft.body,
             link: ctx.link(),
-        }))
+        };
+        let delivery = NewDelivery {
+            target_kind: DeliveryTargetKind::TournamentChannel,
+            target_id: ctx.tournament_id.as_uuid(),
+            kind: draft.kind,
+            payload: serde_json::to_value(&payload)
+                .map_err(|e| DomainError::Internal(e.to_string()))?,
+            dedupe_key: draft.channel_key.unwrap_or(draft.dedupe_key),
+            expires_at: Utc::now() + draft.kind.channel_ttl(),
+        };
+        self.repo.enqueue_delivery(&delivery).await
     }
 
     /// Remind every side whose check-in window closes within `within` and
     /// that has not checked in. Each side is reminded once per match.
-    pub async fn remind_check_ins(&self, now: DateTime<Utc>, within: Duration) -> Vec<DiscordPost> {
+    /// Returns how many channel posts were queued.
+    pub async fn remind_check_ins(&self, now: DateTime<Utc>, within: Duration) -> usize {
         let candidates = match self
             .repo
             .check_in_reminder_candidates(now, now + within)
@@ -261,12 +324,12 @@ impl<R: NotificationRepository> NotificationService<R> {
             Ok(c) => c,
             Err(e) => {
                 warn!(error = %e, "could not list check-in reminders");
-                return Vec::new();
+                return 0;
             }
         };
-        let mut posts = Vec::new();
+        let mut queued = 0;
         for c in candidates {
-            if let Some(post) = self
+            if self
                 .notify(NotificationEvent::CheckinReminder {
                     match_id: c.match_id,
                     registration_id: c.registration_id,
@@ -274,10 +337,10 @@ impl<R: NotificationRepository> NotificationService<R> {
                 })
                 .await
             {
-                posts.push(post);
+                queued += 1;
             }
         }
-        posts
+        queued
     }
 
     /// A page of the user's notifications, newest first.
@@ -368,7 +431,7 @@ impl<R: NotificationRepository> NotificationService<R> {
             Some(url) => url.is_some(),
             None => current
                 .as_ref()
-                .is_some_and(|s| s.discord_webhook_url.is_some()),
+                .is_some_and(TournamentNotificationSettings::has_webhook),
         };
         if discord_enabled && !will_have_url {
             return Err(DomainError::InvalidState(
@@ -378,6 +441,78 @@ impl<R: NotificationRepository> NotificationService<R> {
         self.repo
             .upsert_settings(tournament_id, discord_enabled, webhook, updated_by)
             .await
+    }
+}
+
+impl<R: NotificationRepository> NotificationService<R> {
+    /// How many of the tournament channel's posts are waiting to be sent.
+    pub async fn pending_channel_posts(
+        &self,
+        tournament_id: TournamentId,
+    ) -> Result<i64, DomainError> {
+        self.repo
+            .pending_deliveries(
+                DeliveryTargetKind::TournamentChannel,
+                tournament_id.as_uuid(),
+            )
+            .await
+    }
+
+    /// The tournament channel's recent deliveries, newest first.
+    pub async fn channel_deliveries(
+        &self,
+        tournament_id: TournamentId,
+        status: Option<DeliveryStatus>,
+        limit: i64,
+    ) -> Result<Vec<NotificationDelivery>, DomainError> {
+        self.repo
+            .list_deliveries(
+                DeliveryTargetKind::TournamentChannel,
+                tournament_id.as_uuid(),
+                status,
+                limit.clamp(1, 100),
+            )
+            .await
+    }
+
+    /// Send a failed, expired or skipped channel post again, now. It gets
+    /// a fresh time-to-live from now, as for its kind.
+    ///
+    /// # Errors
+    ///
+    /// `LookupFailed` (404) when the tournament has no such delivery,
+    /// `Conflict` (409) when it is not failed, expired or skipped.
+    pub async fn retry_channel_delivery(
+        &self,
+        tournament_id: TournamentId,
+        id: NotificationDeliveryId,
+        now: DateTime<Utc>,
+    ) -> Result<NotificationDelivery, DomainError> {
+        let target = DeliveryTargetKind::TournamentChannel;
+        let current = self
+            .repo
+            .get_delivery(target, tournament_id.as_uuid(), id)
+            .await?
+            .ok_or_else(|| DomainError::LookupFailed {
+                resource: "notification delivery",
+                query: id.to_string(),
+            })?;
+        if !current.status.retryable() {
+            return Err(DomainError::Conflict(format!(
+                "Only failed, expired or skipped deliveries can be retried; this one is {}",
+                current.status.as_str()
+            )));
+        }
+        let ttl = current
+            .kind
+            .parse::<NotificationKind>()
+            .map_or(Duration::hours(1), NotificationKind::channel_ttl);
+        self.repo
+            .requeue_delivery(target, tournament_id.as_uuid(), id, now, now + ttl)
+            .await?
+            .ok_or_else(|| {
+                DomainError::Conflict("The delivery changed meanwhile; reload".to_string())
+            })
     }
 }
 
@@ -403,6 +538,35 @@ pub fn validate_webhook_url(url: &str) -> Result<(), DomainError> {
                 .to_string(),
         ))
     }
+}
+
+/// The channel's key for a match result: the same for the game server's
+/// report and for the confirmed result, so the channel is told once unless
+/// the result changed in between.
+///
+/// It includes the match's latest server reservation, so a match that was
+/// reset and played again on a new server is announced again.
+fn result_channel_key(
+    ctx: &MatchNotificationContext,
+    play: &str,
+    winner: TournamentRegistrationId,
+    score1: i32,
+    score2: i32,
+) -> String {
+    format!(
+        "result:{}:{play}:{winner}:{}-{}",
+        ctx.match_id,
+        score1.max(score2),
+        score1.min(score2)
+    )
+}
+
+/// `before` + the map's name + `after`, or nothing when it is unknown.
+fn map_suffix(map: Option<&str>, before: &str, after: &str) -> String {
+    map.map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("{before}{m}{after}"))
+        .unwrap_or_default()
 }
 
 /// The text and audience of an event, or `None` when it concerns nobody.
@@ -431,6 +595,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                     "{who} proposed times for {fixture} (round {round}). Accept one, or suggest others."
                 ),
                 dedupe_key: format!("proposal:{proposal_id}"),
+                channel_key: None,
                 recipients: vec![to],
                 audience: Audience::Schedulers,
             }
@@ -443,6 +608,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 when(*scheduled_at)
             ),
             dedupe_key: format!("scheduled:{}:{}", ctx.match_id, scheduled_at.timestamp()),
+            channel_key: None,
             recipients: both,
             audience: Audience::Roster,
         },
@@ -457,6 +623,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "Your opponent turned down the times proposed for {fixture} (round {round}). Propose other times."
             ),
             dedupe_key: format!("proposal_rejected:{proposal_id}"),
+            channel_key: None,
             recipients: vec![*proposed_by],
             audience: Audience::Schedulers,
         },
@@ -471,6 +638,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "Nobody answered the times proposed for {fixture} (round {round}). Propose again, or ask an organiser."
             ),
             dedupe_key: format!("proposal_expired:{proposal_id}"),
+            channel_key: None,
             recipients: vec![*proposed_by],
             audience: Audience::Schedulers,
         },
@@ -482,6 +650,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 when(*scheduled_at)
             ),
             dedupe_key: format!("scheduled:{}:{}", ctx.match_id, scheduled_at.timestamp()),
+            channel_key: None,
             recipients: both,
             audience: Audience::Roster,
         },
@@ -493,6 +662,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 clock(*deadline)
             ),
             dedupe_key: format!("checkin_open:{}:{}", ctx.match_id, deadline.timestamp()),
+            channel_key: None,
             recipients: both,
             audience: Audience::Schedulers,
         },
@@ -509,6 +679,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 clock(*deadline)
             ),
             dedupe_key: format!("checkin_reminder:{}:{registration_id}", ctx.match_id),
+            channel_key: None,
             recipients: vec![*registration_id],
             audience: Audience::Schedulers,
         },
@@ -517,6 +688,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
             title: "Map veto started".to_string(),
             body: format!("The map veto for {fixture} (round {round}) has started."),
             dedupe_key: format!("veto:{session_id}"),
+            channel_key: None,
             recipients: both,
             audience: Audience::Schedulers,
         },
@@ -527,6 +699,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "The game server for {fixture} (round {round}) is ready. Connect from the match page."
             ),
             dedupe_key: format!("server_ready:{reservation_id}"),
+            channel_key: None,
             recipients: both,
             audience: Audience::Roster,
         },
@@ -537,6 +710,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "Every game server is busy. {fixture} (round {round}) gets the next free one."
             ),
             dedupe_key: format!("server_queued:{reservation_id}"),
+            channel_key: None,
             recipients: both,
             audience: Audience::Schedulers,
         },
@@ -547,6 +721,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "A game server is now loading {fixture} (round {round}). Connect details appear on the match page shortly."
             ),
             dedupe_key: format!("server_assigned:{reservation_id}"),
+            channel_key: None,
             recipients: both,
             audience: Audience::Roster,
         },
@@ -575,6 +750,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 title: "Result to confirm".to_string(),
                 body,
                 dedupe_key: format!("claim:{claim_id}"),
+                channel_key: None,
                 recipients,
                 audience: Audience::Schedulers,
             }
@@ -602,11 +778,24 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 ),
                 _ => format!("{fixture} (round {round}) is over."),
             };
+            // The channel already heard this result if the game server
+            // reported it (`MatchFinished`) and nothing changed since.
+            let channel_key = match (
+                ctx.winner_registration_id,
+                ctx.participant1_score,
+                ctx.participant2_score,
+            ) {
+                (Some(w), Some(a), Some(b)) if status == "completed" => {
+                    Some(result_channel_key(ctx, &ctx.play_key(), w, a, b))
+                }
+                _ => None,
+            };
             Draft {
                 kind: NotificationKind::ResultFinal,
                 title: "Match result final".to_string(),
                 body,
                 dedupe_key: format!("final:{}:{status}", ctx.match_id),
+                channel_key,
                 recipients: both,
                 audience: Audience::Roster,
             }
@@ -618,6 +807,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "An organiser ruled on the dispute for {fixture} (round {round}). See the match page."
             ),
             dedupe_key: format!("dispute:{dispute_id}"),
+            channel_key: None,
             recipients: both,
             audience: Audience::Roster,
         },
@@ -628,9 +818,96 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 "An organiser reset {fixture} (round {round}). It will be scheduled and played again."
             ),
             dedupe_key: format!("reset:{}:{}", ctx.match_id, Utc::now().timestamp()),
+            channel_key: None,
             recipients: both,
             audience: Audience::Roster,
         },
+        NotificationEvent::MatchLive {
+            game_number,
+            map,
+            reservation_id,
+            ..
+        } => {
+            let on = map_suffix(map.as_deref(), " on ", "");
+            let (title, body) = if *game_number <= 1 {
+                (
+                    "Match live".to_string(),
+                    format!("{fixture} (round {round}) is live{on}."),
+                )
+            } else {
+                (
+                    format!("Map {game_number} live"),
+                    format!("Map {game_number} of {fixture} (round {round}) is live{on}."),
+                )
+            };
+            Draft {
+                kind: NotificationKind::MatchLive,
+                title,
+                body,
+                // Per reservation: a reset match replayed on a new server
+                // goes live again.
+                dedupe_key: format!("live:{}:{reservation_id}:{game_number}", ctx.match_id),
+                channel_key: None,
+                recipients: both,
+                audience: Audience::Roster,
+            }
+        }
+        NotificationEvent::MapResult {
+            game_number,
+            map,
+            reservation_id,
+            participant1_score,
+            participant2_score,
+            ..
+        } => {
+            let (a, b) = (*participant1_score, *participant2_score);
+            let winner = if a > b {
+                ctx.participant1_registration_id
+            } else {
+                ctx.participant2_registration_id
+            }?;
+            if a == b {
+                return None;
+            }
+            Draft {
+                kind: NotificationKind::MapResult,
+                title: "Map result".to_string(),
+                body: format!(
+                    "Map {game_number}{} of {fixture} (round {round}): {} won {}-{}.",
+                    map_suffix(map.as_deref(), " (", ")"),
+                    ctx.name_of(winner),
+                    a.max(b),
+                    a.min(b)
+                ),
+                dedupe_key: format!("map:{}:{reservation_id}:{game_number}", ctx.match_id),
+                channel_key: None,
+                recipients: both,
+                audience: Audience::Roster,
+            }
+        }
+        NotificationEvent::MatchFinished {
+            winner,
+            reservation_id,
+            participant1_score,
+            participant2_score,
+            ..
+        } => {
+            let (a, b) = (*participant1_score, *participant2_score);
+            Draft {
+                kind: NotificationKind::MatchFinished,
+                title: "Match finished".to_string(),
+                body: format!(
+                    "{fixture} (round {round}) has finished: {} won {}-{}. The result becomes final unless disputed.",
+                    ctx.name_of(*winner),
+                    a.max(b),
+                    a.min(b)
+                ),
+                dedupe_key: result_channel_key(ctx, &reservation_id.to_string(), *winner, a, b),
+                channel_key: None,
+                recipients: both,
+                audience: Audience::Roster,
+            }
+        }
     };
     if d.recipients.is_empty() {
         return None;

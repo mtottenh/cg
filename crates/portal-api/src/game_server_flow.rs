@@ -1058,17 +1058,27 @@ async fn process_event(
                 tracing::debug!(match_id = %reservation.match_id, error = %e,
                     "going_live transition skipped");
             }
-            if let Some(map_number) = event.map_number
-                && let Ok(Some(game)) = state
-                    .tournament_match_game_repo
-                    .find_by_number(
-                        reservation.match_id,
-                        game_number_for(reservation, Some(map_number)),
-                    )
-                    .await
+            let game_number = game_number_for(reservation, event.map_number);
+            let game = state
+                .tournament_match_game_repo
+                .find_by_number(reservation.match_id, game_number)
+                .await
+                .ok()
+                .flatten();
+            if event.map_number.is_some()
+                && let Some(game) = &game
             {
                 let _ = state.tournament_match_game_repo.start(game.id).await;
             }
+            state
+                .notifier
+                .emit(NotificationEvent::MatchLive {
+                    match_id: reservation.match_id,
+                    reservation_id: reservation.id.as_uuid(),
+                    game_number,
+                    map: game.and_then(|g| g.map_id),
+                })
+                .await;
             crate::pug_flow::on_match_live(state, reservation.match_id).await;
             broadcast_reservation_by_id(state, reservation.id).await;
         }
@@ -1133,16 +1143,27 @@ async fn apply_map_result(
         ));
     };
     let game_number = game_number_for(reservation, event.map_number);
-    if let Some(game) = state
+    let game = state
         .tournament_match_game_repo
         .find_by_number(reservation.match_id, game_number)
-        .await?
-    {
+        .await?;
+    if let Some(game) = &game {
         state
             .tournament_match_game_repo
             .submit_result(game.id, s1, s2, winner, None, None)
             .await?;
     }
+    state
+        .notifier
+        .emit(NotificationEvent::MapResult {
+            match_id: reservation.match_id,
+            reservation_id: reservation.id.as_uuid(),
+            game_number,
+            map: game.and_then(|g| g.map_id),
+            participant1_score: s1,
+            participant2_score: s2,
+        })
+        .await;
     Ok(())
 }
 
@@ -1319,6 +1340,16 @@ async fn apply_series_end(
                     match_id: reservation.match_id,
                     claim_id: claim.id,
                     reported_by: None,
+                })
+                .await;
+            state
+                .notifier
+                .emit(NotificationEvent::MatchFinished {
+                    match_id: reservation.match_id,
+                    reservation_id: reservation.id.as_uuid(),
+                    winner,
+                    participant1_score: s1,
+                    participant2_score: s2,
                 })
                 .await;
         }

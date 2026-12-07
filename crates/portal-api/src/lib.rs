@@ -44,6 +44,7 @@ pub mod websocket;
 pub use app::{AppConfigError, create_app, try_create_app};
 pub use background::spawn_lifecycle_task;
 pub use game_server_flow::spawn_server_assignment_task;
+pub use notifications::spawn_delivery_task;
 pub use observability::spawn_metrics_sampler;
 pub use state::{
     AdminState, AppState, AuthState, AvailabilityState, BanState, DemoState, DisputeState,

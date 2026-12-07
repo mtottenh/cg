@@ -35,7 +35,7 @@ pub use league_team::{
     LeagueSeasonParticipantService, LeagueSeasonService, LeagueTeamInvitationService,
     LeagueTeamService, RosterLockOverride,
 };
-pub use notification::{DiscordPost, NotificationEvent, NotificationPage, NotificationService};
+pub use notification::{NotificationEvent, NotificationPage, NotificationService};
 pub use permission::PermissionService;
 pub use player::{PlayerSearchResult, PlayerService};
 pub use player_game_profile::PlayerGameProfileService;

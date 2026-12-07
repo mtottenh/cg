@@ -4,7 +4,7 @@ mod telemetry;
 
 use anyhow::Result;
 use portal_api::{
-    AppState, TokenConfig, spawn_lifecycle_task, spawn_metrics_sampler,
+    AppState, TokenConfig, spawn_delivery_task, spawn_lifecycle_task, spawn_metrics_sampler,
     spawn_server_assignment_task, spawn_timeout_warning_task, try_create_app,
 };
 use portal_db::{PoolConfig, create_pool};
@@ -72,6 +72,11 @@ async fn main() -> Result<()> {
         token_config.access_token_expiry_minutes, token_config.refresh_token_expiry_minutes
     );
 
+    // A PORTAL_SECRETS_KEY that is set but unusable would make stored
+    // webhook URLs unreadable and new ones plaintext: refuse to start.
+    // Unset is fine (plaintext; development).
+    portal_db::SecretBox::from_env().map_err(|e| anyhow::anyhow!("refusing to start: {e}"))?;
+
     // Create app state
     let state = AppState::new(pool, jwt_secret)
         .await
@@ -87,6 +92,7 @@ async fn main() -> Result<()> {
     let timeout_handle = spawn_timeout_warning_task(state.clone(), Arc::clone(&shutdown));
     let lifecycle_handle = spawn_lifecycle_task(state.clone(), Arc::clone(&shutdown));
     let assignment_handle = spawn_server_assignment_task(state.clone(), Arc::clone(&shutdown));
+    let delivery_handle = spawn_delivery_task(state.clone(), Arc::clone(&shutdown));
     let sampler_handle = spawn_metrics_sampler(state.clone(), Arc::clone(&shutdown), pool_max);
 
     // Keep a handle to the pool so we can drain it after the server stops.
@@ -150,6 +156,11 @@ async fn main() -> Result<()> {
         Ok(Ok(())) => info!("server assignment task exited cleanly"),
         Ok(Err(e)) => warn!(error = %e, "server assignment task panicked"),
         Err(_) => warn!("server assignment task did not exit within 10s; abandoning"),
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(10), delivery_handle).await {
+        Ok(Ok(())) => info!("Discord delivery task exited cleanly"),
+        Ok(Err(e)) => warn!(error = %e, "Discord delivery task panicked"),
+        Err(_) => warn!("Discord delivery task did not exit within 10s; abandoning"),
     }
     match tokio::time::timeout(std::time::Duration::from_secs(10), sampler_handle).await {
         Ok(Ok(())) => info!("metrics sampler exited cleanly"),

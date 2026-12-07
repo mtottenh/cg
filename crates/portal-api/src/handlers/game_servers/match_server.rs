@@ -487,6 +487,10 @@ pub struct RestoreBackupRequest {
 pub struct RestoreBackupResponse {
     /// The backup file that was loaded.
     pub filename: String,
+    /// What happened to the match's substitutions: the backup carries its
+    /// own roster, so they are re-applied after it loads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub substitutes_note: Option<String>,
 }
 
 /// Restore a round backup onto the match's server (admin, Phase 4).
@@ -521,11 +525,15 @@ pub async fn restore_match_server(
 
     tracing::info!(admin = %auth.username, %match_id, before_round = ?body.before_round,
         "admin backup restore");
-    let filename = game_server_flow::restore_backup(&state, match_id, body.before_round)
-        .await
-        .map_err(ApiError::from)?;
+    let (filename, substitutes_note) =
+        game_server_flow::restore_backup(&state, match_id, body.before_round)
+            .await
+            .map_err(ApiError::from)?;
     Ok(Json(DataResponse::new(
-        RestoreBackupResponse { filename },
+        RestoreBackupResponse {
+            filename,
+            substitutes_note,
+        },
         request_id,
     )))
 }

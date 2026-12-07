@@ -21,7 +21,7 @@ use portal_core::ids::{
 };
 use portal_core::types::{
     ReservationStatus, SubstitutionKind, SubstitutionSource, SubstitutionStatus,
-    substitutes_are_minority,
+    TournamentMatchStatus, substitutes_are_minority,
 };
 use portal_domain::entities::{MatchSubstitution, ServerReservation, TournamentMatch};
 use portal_domain::repositories::{
@@ -88,10 +88,78 @@ pub struct SubstitutionOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Whether a role may change its side's lineup.
+///
+/// The captain chain (captain, owner, active veto delegate) or a tournament
+/// admin. Any member of a PUG side, or a solo player, gets `Player` from the
+/// veto check and may not.
+#[must_use]
+pub const fn manages_lineup(role: VetoAuthorizationRole) -> bool {
+    matches!(
+        role,
+        VetoAuthorizationRole::Captain
+            | VetoAuthorizationRole::Owner
+            | VetoAuthorizationRole::Delegate
+            | VetoAuthorizationRole::TournamentAdmin
+    )
+}
+
+/// A per-match advisory lock serialising substitution decisions.
+///
+/// Check + insert + apply run under it, across requests and API instances.
+/// The work itself runs on other pool connections; this one only holds the
+/// lock. Dropping it (an error, a cancelled request) rolls the transaction
+/// back when the connection returns to the pool, which releases the lock.
+struct MatchLock(sqlx::Transaction<'static, sqlx::Postgres>);
+
+impl MatchLock {
+    async fn acquire(state: &AppState, match_id: TournamentMatchId) -> Result<Self, DomainError> {
+        let internal = |e: sqlx::Error| DomainError::Internal(e.to_string());
+        let mut tx = state.db_pool.begin().await.map_err(internal)?;
+        // A stuck holder must not wedge every later request.
+        sqlx::query("SET LOCAL lock_timeout = '15s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("match_substitutions:{match_id}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                DomainError::Conflict(format!(
+                    "another substitution for this match is being processed; try again ({e})"
+                ))
+            })?;
+        Ok(Self(tx))
+    }
+
+    async fn release(self) {
+        if let Err(e) = self.0.rollback().await {
+            tracing::warn!(error = %e, "could not release the substitution lock cleanly");
+        }
+    }
+}
+
 /// Request a substitution. Errors are user-facing
 /// (`InvalidState`/`NotAuthorized`/`Conflict`).
 #[allow(clippy::too_many_lines)]
 pub async fn request_substitution(
+    state: &AppState,
+    match_id: TournamentMatchId,
+    requester: Requester,
+    request: SubstitutionRequest,
+) -> Result<SubstitutionOutcome, DomainError> {
+    // One substitution decision at a time per match: the checks below read
+    // both sides' lists, and two captains (or a captain and a console add)
+    // must not both pass them for the same player.
+    let lock = MatchLock::acquire(state, match_id).await?;
+    let result = request_substitution_locked(state, match_id, requester, request).await;
+    lock.release().await;
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn request_substitution_locked(
     state: &AppState,
     match_id: TournamentMatchId,
     requester: Requester,
@@ -156,17 +224,16 @@ pub async fn request_substitution(
     let is_team1 = registration_id == reg1;
 
     // Authority: captain / owner / active delegate (the veto chain), or a
-    // tournament admin.
+    // tournament admin. A PUG member or solo player (`Player`) is not.
     let role = state
         .veto_authorization_service
         .can_act_for_registration(registration_id, requester.user_id, requester.player_id)
         .await;
     let source = match role {
         Ok(VetoAuthorizationRole::TournamentAdmin) => SubstitutionSource::Admin,
-        Ok(_) if requester.is_admin => SubstitutionSource::Admin,
-        Ok(_) => SubstitutionSource::Captain,
-        Err(_) if requester.is_admin => SubstitutionSource::Admin,
-        Err(_) => {
+        _ if requester.is_admin => SubstitutionSource::Admin,
+        Ok(role) if manages_lineup(role) => SubstitutionSource::Captain,
+        _ => {
             return Err(DomainError::NotAuthorized(
                 "only the captain (or a veto delegate) can add substitutes".into(),
             ));
@@ -177,6 +244,29 @@ pub async fn request_substitution(
         return Err(DomainError::NotAuthorized(
             "only an admin can override the substitution rules".into(),
         ));
+    }
+    // Once the result is in (or disputed) the lineup is evidence: captains
+    // are done; an admin may still correct it, with a reason on the record.
+    if matches!(
+        match_.status,
+        TournamentMatchStatus::AwaitingResult | TournamentMatchStatus::Disputed
+    ) {
+        if !is_admin {
+            return Err(DomainError::InvalidState(format!(
+                "the match is {}; ask an organiser to change the lineup",
+                match_.status
+            )));
+        }
+        if request
+            .reason
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty())
+        {
+            return Err(DomainError::InvalidState(format!(
+                "the match is {}; give a reason for changing the lineup now",
+                match_.status
+            )));
+        }
     }
 
     let reg = state
@@ -215,7 +305,12 @@ pub async fn request_substitution(
             return Err(DomainError::Conflict(conflict));
         }
         if !check.blocks.is_empty() && !request.override_rules {
-            return Err(DomainError::InvalidState(check.blocks.join("; ")));
+            let shown = if is_admin {
+                &check.blocks
+            } else {
+                &check.public_blocks
+            };
+            return Err(DomainError::InvalidState(shown.join("; ")));
         }
         if request.override_rules {
             warnings.extend(check.blocks.iter().map(|b| format!("overridden: {b}")));
@@ -353,6 +448,7 @@ async fn own_side(
             .can_act_for_registration(reg, requester.user_id, requester.player_id)
             .await
             && role != VetoAuthorizationRole::TournamentAdmin
+            && manages_lineup(role)
         {
             sides.push(reg);
         }
@@ -376,15 +472,80 @@ async fn own_side(
 pub struct IncomingCheck {
     /// Already listed for this match: nothing to do (409).
     pub conflict: Option<String>,
-    /// Rule breaches that block a captain (admins may override).
+    /// Rule breaches that block a captain (admins may override), in full
+    /// (admin-facing: may name ratings).
     pub blocks: Vec<String>,
+    /// The same breaches worded for captains: no exact ratings.
+    pub public_blocks: Vec<String>,
     pub has_steam: bool,
     pub display_name: String,
+}
+
+/// What the incoming-player checks read about a match, loaded once per
+/// request (the candidate search checks many players against it).
+pub struct IncomingContext {
+    tournament_id: portal_core::ids::TournamentId,
+    league_id: Option<portal_core::ids::LeagueId>,
+    game_id: portal_core::ids::GameId,
+    restrictions: portal_domain::entities::eligibility::EligibilityRestrictions,
+    own: Vec<PlayerId>,
+    opposing: Vec<PlayerId>,
+    /// `(ours, theirs)` Steam IDs in the config the server has loaded.
+    loaded: Option<(HashSet<String>, HashSet<String>)>,
+    /// Applied/applying substitutions, oldest first.
+    subs: Vec<MatchSubstitution>,
+    opponent_team_season: Option<portal_core::ids::LeagueTeamSeasonId>,
+    opponent_name: String,
+}
+
+impl IncomingContext {
+    pub async fn load(
+        state: &AppState,
+        match_: &TournamentMatch,
+        tournament: &portal_domain::entities::Tournament,
+        registration_id: TournamentRegistrationId,
+        opponent_id: TournamentRegistrationId,
+        reservation: Option<&ServerReservation>,
+    ) -> Result<Self, DomainError> {
+        let subs = state
+            .match_substitution_repo
+            .list_effective_by_match(match_.id)
+            .await?;
+        let mut own = roster_player_ids(state, registration_id).await?;
+        fold_substitutions(&mut own, registration_id, &subs);
+        let mut opposing = roster_player_ids(state, opponent_id).await?;
+        fold_substitutions(&mut opposing, opponent_id, &subs);
+        let opponent_reg = state
+            .registration_service
+            .get_registration(opponent_id)
+            .await?;
+        Ok(Self {
+            tournament_id: tournament.id,
+            league_id: tournament.league_id,
+            game_id: tournament.game_id,
+            restrictions:
+                portal_domain::entities::eligibility::EligibilityRestrictions::from_settings(
+                    &tournament.settings,
+                ),
+            own,
+            opposing,
+            loaded: reservation.and_then(|r| loaded_team_steam_ids(r, registration_id, match_)),
+            subs,
+            opponent_team_season: opponent_reg.team_season_id,
+            opponent_name: opponent_reg.participant_name,
+        })
+    }
+
+    /// Whether `player_id` came in as a substitute (newest row decides).
+    fn is_substitute_in(&self, player_id: PlayerId) -> bool {
+        newest_says_in(&self.subs, player_id)
+    }
 }
 
 /// Check a player who would come in for `registration_id`.
 ///
 /// - must have a linked Steam ID (always blocks);
+/// - must not be banned or suspended (always blocks);
 /// - must not already be listed for either side (on the loaded server or in
 ///   the effective lists);
 /// - must not be on the opposing roster or effective list (block);
@@ -400,7 +561,26 @@ pub async fn check_incoming(
     reservation: Option<&ServerReservation>,
     player_in: PlayerId,
 ) -> Result<IncomingCheck, DomainError> {
+    let ctx = IncomingContext::load(
+        state,
+        match_,
+        tournament,
+        registration_id,
+        opponent_id,
+        reservation,
+    )
+    .await?;
     let player = state.player_service.get_player(player_in).await?;
+    check_incoming_with(state, &ctx, &player).await
+}
+
+/// [`check_incoming`] against a context loaded once.
+pub async fn check_incoming_with(
+    state: &AppState,
+    ctx: &IncomingContext,
+    player: &portal_domain::entities::Player,
+) -> Result<IncomingCheck, DomainError> {
+    let player_in = player.id;
     let steam64 = player
         .steam_id
         .as_deref()
@@ -419,13 +599,17 @@ pub async fn check_incoming(
             player.display_name
         )));
     };
+    // Banned or suspended players cannot be brought in by anyone.
+    if is_barred(state, ctx, player).await? {
+        return Err(DomainError::InvalidState(format!(
+            "{} is banned or suspended and cannot play",
+            player.display_name
+        )));
+    }
 
-    let own = effective_player_ids(state, match_.id, registration_id).await?;
-    let opposing = effective_player_ids(state, match_.id, opponent_id).await?;
-    let loaded = reservation.and_then(|r| loaded_team_steam_ids(r, registration_id, match_));
-
-    if opposing.contains(&player_in)
-        || loaded
+    if ctx.opposing.contains(&player_in)
+        || ctx
+            .loaded
             .as_ref()
             .is_some_and(|(_, theirs)| theirs.contains(&steam64))
     {
@@ -443,11 +627,9 @@ pub async fn check_incoming(
     // them is exactly what fixes that.
     // A substitution already sent them to the server, whatever the stored
     // config says.
-    let already = own.contains(&player_in)
-        && match &loaded {
-            Some((ours, _)) => {
-                ours.contains(&steam64) || is_substitute_in(state, match_.id, player_in).await
-            }
+    let already = ctx.own.contains(&player_in)
+        && match &ctx.loaded {
+            Some((ours, _)) => ours.contains(&steam64) || ctx.is_substitute_in(player_in),
             None => true,
         };
     if already {
@@ -457,37 +639,79 @@ pub async fn check_incoming(
 
     // Opposing roster (lineup design Q7 / P-26): a player may sub for any
     // team except against their own.
-    let opponent_reg = state
-        .registration_service
-        .get_registration(opponent_id)
-        .await?;
-    if let Some(ts) = opponent_reg.team_season_id
+    if let Some(ts) = ctx.opponent_team_season
         && state
             .league_team_member_repo
             .is_member(ts, player_in)
             .await?
     {
-        check.blocks.push(format!(
+        let msg = format!(
             "{} is on {}'s roster and cannot play against them",
-            player.display_name, opponent_reg.participant_name
-        ));
+            player.display_name, ctx.opponent_name
+        );
+        check.blocks.push(msg.clone());
+        check.public_blocks.push(msg);
     }
 
     // Elo caps (§5a): the per-player restrictions. Team aggregates are
     // judged on who actually played, at demo review.
-    let restrictions = portal_domain::entities::eligibility::EligibilityRestrictions::from_settings(
-        &tournament.settings,
-    );
     let violations = state
         .eligibility_service
-        .check_players(&restrictions, tournament.game_id, &[player_in])
+        .check_players(&ctx.restrictions, ctx.game_id, &[player_in])
         .await?;
     for v in violations {
         check
             .blocks
             .push(format!("{}: {}", player.display_name, v.message));
+        check.public_blocks.push(format!(
+            "{} is {}",
+            player.display_name,
+            public_restriction(&v.restriction)
+        ));
     }
     Ok(check)
+}
+
+/// A restriction breach worded without the player's numbers (captains see
+/// this; the exact rating is the player's business and the organisers').
+fn public_restriction(restriction: &str) -> &'static str {
+    match restriction {
+        "max_rating_per_player" | "max_peak_rating_per_player" | "max_avg_rating_per_player" => {
+            "over the tournament rating cap"
+        }
+        "min_rating_per_player" => "under the tournament's minimum rating",
+        "min_matches_played" => "short of the tournament's minimum matches played",
+        "allowed_rank_tiers" => "outside the tournament's allowed rank tiers",
+        _ => "not eligible for this tournament",
+    }
+}
+
+/// Banned (platform, this league or this tournament) or suspended.
+async fn is_barred(
+    state: &AppState,
+    ctx: &IncomingContext,
+    player: &portal_domain::entities::Player,
+) -> Result<bool, DomainError> {
+    if state
+        .user_service
+        .get_user(player.user_id)
+        .await
+        .is_ok_and(|u| u.is_restricted())
+    {
+        return Ok(true);
+    }
+    let bans = state.ban_service.get_active_bans(player.user_id).await?;
+    Ok(bans.iter().filter(|b| b.is_active()).any(|b| {
+        use portal_domain::entities::BanType;
+        match b.ban_type {
+            BanType::Platform => true,
+            BanType::Tournament => b.scope_id == Some(ctx.tournament_id.as_uuid()),
+            BanType::League => {
+                ctx.league_id.is_some() && b.scope_id == ctx.league_id.map(|l| l.as_uuid())
+            }
+            BanType::Matchmaking | BanType::Chat => false,
+        }
+    }))
 }
 
 /// `(this side's, the other side's)` Steam IDs in the config a server has
@@ -638,7 +862,11 @@ pub async fn is_substitute_in(
     else {
         return false;
     };
-    // The newest row mentioning the player decides.
+    newest_says_in(&subs, player_id)
+}
+
+/// The newest row mentioning the player decides whether they came in.
+fn newest_says_in(subs: &[MatchSubstitution], player_id: PlayerId) -> bool {
     subs.iter()
         .rev()
         .find(|s| s.player_in_id == Some(player_id) || s.player_out_id == Some(player_id))
@@ -729,12 +957,14 @@ async fn mark_applied(
     state: &AppState,
     substitution: &MatchSubstitution,
 ) -> Result<(), DomainError> {
-    state
+    if state
         .match_substitution_repo
         .mark_applied(substitution.id, Utc::now())
-        .await?;
-    notify_added(state, substitution).await;
-    broadcast_lineup_update(state, substitution.match_id);
+        .await?
+    {
+        notify_added(state, substitution).await;
+        broadcast_lineup_update(state, substitution.match_id);
+    }
     Ok(())
 }
 
@@ -837,8 +1067,9 @@ async fn apply_substitution(
     };
 
     // Add half.
+    let mut in_on_server = substitution.in_applied_at.is_some();
     if let Some(player_in) = substitution.player_in_id
-        && substitution.in_applied_at.is_none()
+        && !in_on_server
     {
         let Some((steam64, name)) = steam64_of(state, player_in).await? else {
             return fail(
@@ -854,23 +1085,49 @@ async fn apply_substitution(
                 server_id,
                 AgentCommand::RosterEdit {
                     remove: vec![],
-                    add: vec![(steam64, team.to_string(), name)],
+                    add: vec![(steam64.clone(), team.to_string(), name)],
                 },
             )
             .await;
-        if !accepted(state, substitution, outcome).await? {
+        if !accepted(state, substitution, outcome, false).await? {
             return Ok(());
         }
-        state
+        if !state
             .match_substitution_repo
             .mark_in_applied(substitution.id, Utc::now())
-            .await?;
+            .await?
+        {
+            // Cancelled or rejected while the edit was in flight: take the
+            // player back off so the server matches the portal.
+            tracing::warn!(substitution_id = %substitution.id,
+                "substitution withdrawn while being applied; undoing the add");
+            let _ = state
+                .agent_manager
+                .send_command(
+                    server_id,
+                    AgentCommand::RosterEdit {
+                        remove: vec![steam64],
+                        add: vec![],
+                    },
+                )
+                .await;
+            return Ok(());
+        }
+        in_on_server = true;
         notify_added(state, substitution).await;
         broadcast_lineup_update(state, substitution.match_id);
     }
 
     // Remove half.
     if let Some(player_out) = substitution.player_out_id {
+        if in_on_server
+            && trigger == ApplyTrigger::Sweep
+            && substitution.attempts >= MAX_APPLY_ATTEMPTS
+        {
+            // The removal has kept failing; the side has been told. Only
+            // round ends retry it now, so the sweep does not hammer RCON.
+            return Ok(());
+        }
         if reservation.status == ReservationStatus::Live
             && trigger != ApplyTrigger::RoundEnd
             && !between_rounds(state, server_id).await
@@ -892,17 +1149,22 @@ async fn apply_substitution(
                     },
                 )
                 .await;
-            if !accepted(state, substitution, outcome).await? {
+            if !accepted(state, substitution, outcome, in_on_server).await? {
                 return Ok(());
             }
         }
         // No Steam ID: they were never on the server's list. Nothing to send.
     }
 
-    state
+    if !state
         .match_substitution_repo
         .mark_applied(substitution.id, Utc::now())
-        .await?;
+        .await?
+    {
+        tracing::warn!(substitution_id = %substitution.id,
+            "substitution changed state while being applied; left as it is");
+        return Ok(());
+    }
     if substitution.kind == SubstitutionKind::Short {
         update_ready_count(state, &match_, server_id).await;
     }
@@ -926,17 +1188,47 @@ async fn between_rounds(state: &AppState, server_id: portal_core::ids::GameServe
 /// Whether the agent accepted a roster edit. A refusal is recorded: a
 /// halftime refusal just waits, anything else counts as an attempt and the
 /// row fails after [`MAX_APPLY_ATTEMPTS`].
+///
+/// `add_on_server`: this is a swap's removal half and the incoming player is
+/// already playing. Failing the row would drop them from every config (and
+/// a Reload would kick them), so the row stays `applying`, the side is told
+/// once, and round ends keep retrying the removal.
 async fn accepted(
     state: &AppState,
     substitution: &MatchSubstitution,
     outcome: Result<crate::websocket::agent_manager::AgentCommandOutcome, DomainError>,
+    add_on_server: bool,
 ) -> Result<bool, DomainError> {
     let reason = match outcome {
         Ok(result) if result.ok => {
             let output = result.output.unwrap_or_default();
-            // MatchZy refuses roster commands during halftime (§2.1); the
-            // console output is the only signal.
-            if output.to_ascii_lowercase().contains("halftime") {
+            // RCON "succeeds" whatever MatchZy thought of the line; its
+            // console reply is the only signal.
+            let reply = classify_matchzy_reply(&output);
+            if matches!(reply, MatchzyReply::NoMatch | MatchzyReply::Refused) {
+                let reason = format!("MatchZy refused the roster edit: {}", first_line(&output));
+                let attempts = state
+                    .match_substitution_repo
+                    .record_attempt(substitution.id, &reason)
+                    .await?;
+                tracing::warn!(substitution_id = %substitution.id, attempts, %reason,
+                    "substitution roster edit refused");
+                if attempts >= MAX_APPLY_ATTEMPTS {
+                    if add_on_server {
+                        removal_stuck(state, substitution, attempts, &reason).await?;
+                    } else {
+                        fail(
+                            state,
+                            substitution,
+                            &format!("gave up after {attempts} attempts: {reason}"),
+                        )
+                        .await?;
+                    }
+                }
+                return Ok(false);
+            }
+            // MatchZy refuses roster commands during halftime (§2.1).
+            if reply == MatchzyReply::Halftime {
                 tracing::info!(substitution_id = %substitution.id,
                     "roster edit blocked by halftime; will retry");
                 state
@@ -965,14 +1257,65 @@ async fn accepted(
     tracing::warn!(substitution_id = %substitution.id, attempts, %reason,
         "substitution roster edit failed");
     if attempts >= MAX_APPLY_ATTEMPTS {
-        fail(
-            state,
-            substitution,
-            &format!("gave up after {attempts} attempts: {reason}"),
-        )
-        .await?;
+        if add_on_server {
+            removal_stuck(state, substitution, attempts, &reason).await?;
+        } else {
+            fail(
+                state,
+                substitution,
+                &format!("gave up after {attempts} attempts: {reason}"),
+            )
+            .await?;
+        }
     }
     Ok(false)
+}
+
+/// A swap's removal keeps failing while the incoming player is already on
+/// the server. The add stands; the outgoing player is still listed on the
+/// server until a round end gets the removal through (or an admin removes
+/// them). Tell the side once.
+async fn removal_stuck(
+    state: &AppState,
+    substitution: &MatchSubstitution,
+    attempts: i32,
+    reason: &str,
+) -> Result<(), DomainError> {
+    let out_name = match substitution.player_out_id {
+        Some(p) => player_name(state, p).await,
+        None => "the outgoing player".to_string(),
+    };
+    let note = format!(
+        "{out_name} could not be taken off the server after {attempts} attempts ({reason}); \
+         the substitute is playing, and the removal is retried at each round end"
+    );
+    state
+        .match_substitution_repo
+        .set_status(
+            substitution.id,
+            SubstitutionStatus::Applying,
+            Some(&note),
+            None,
+        )
+        .await?;
+    if attempts > MAX_APPLY_ATTEMPTS {
+        // Already reported; the note above keeps the latest error.
+        return Ok(());
+    }
+    tracing::error!(match_id = %substitution.match_id, substitution_id = %substitution.id,
+        %reason, "swap removal keeps failing — admin attention needed");
+    state
+        .notifier
+        .emit(NotificationEvent::SubstitutionFailed {
+            match_id: substitution.match_id,
+            substitution_id: substitution.id.as_uuid(),
+            registration_id: substitution.registration_id,
+            player_name: out_name,
+            reason: note,
+        })
+        .await;
+    broadcast_lineup_update(state, substitution.match_id);
+    Ok(())
 }
 
 /// Mark a substitution failed and tell its side.
@@ -1168,6 +1511,10 @@ fn broadcast_lineup_update(state: &AppState, match_id: TournamentMatchId) {
 }
 
 /// Apply an admin-approved substitution.
+///
+/// Re-runs the incoming-player checks under the match lock: the side's
+/// request may have been made before another add put the same player on
+/// the other side, or before they were banned.
 pub async fn approve_and_apply(
     state: &AppState,
     substitution_id: MatchSubstitutionId,
@@ -1178,19 +1525,78 @@ pub async fn approve_and_apply(
         .find_by_id(substitution_id)
         .await?
         .ok_or_else(|| DomainError::InvalidState("substitution not found".into()))?;
+    let lock = MatchLock::acquire(state, substitution.match_id).await?;
+    let result = approve_locked(state, substitution_id, approved_by).await;
+    lock.release().await;
+    result
+}
+
+async fn approve_locked(
+    state: &AppState,
+    substitution_id: MatchSubstitutionId,
+    approved_by: UserId,
+) -> Result<(), DomainError> {
+    let substitution = reload(state, substitution_id).await?;
     if substitution.status != SubstitutionStatus::AwaitingApproval {
         return Err(DomainError::InvalidState(
             "substitution is not awaiting approval".into(),
         ));
     }
     let match_ = get_match(state, substitution.match_id).await?;
-    if match_.status.is_terminal() {
+    if match_.status.is_terminal()
+        || matches!(
+            match_.status,
+            TournamentMatchStatus::AwaitingResult | TournamentMatchStatus::Disputed
+        )
+    {
         return Err(DomainError::InvalidState(format!(
-            "the match is {}; substitutions are closed",
+            "the match is {}; reject this and add the player yourself with a reason",
             match_.status
         )));
     }
-    state
+    if let Some(player_in) = substitution.player_in_id {
+        let (Some(reg1), Some(reg2)) = (
+            match_.participant1_registration_id,
+            match_.participant2_registration_id,
+        ) else {
+            return Err(DomainError::InvalidState(
+                "both sides of the match must be decided first".into(),
+            ));
+        };
+        let opponent_id = if substitution.registration_id == reg1 {
+            reg2
+        } else {
+            reg1
+        };
+        let tournament = state
+            .tournament_service
+            .get_tournament(match_.tournament_id)
+            .await?;
+        let reservation = state
+            .server_reservation_repo
+            .find_live_by_match(match_.id)
+            .await?;
+        let check = check_incoming(
+            state,
+            &match_,
+            &tournament,
+            substitution.registration_id,
+            opponent_id,
+            reservation.as_ref(),
+            player_in,
+        )
+        .await?;
+        if let Some(conflict) = check.conflict {
+            return Err(DomainError::Conflict(conflict));
+        }
+        if !check.blocks.is_empty() {
+            return Err(DomainError::InvalidState(format!(
+                "{}; reject this, or add the player yourself with an override",
+                check.blocks.join("; ")
+            )));
+        }
+    }
+    if !state
         .match_substitution_repo
         .set_status(
             substitution_id,
@@ -1198,11 +1604,112 @@ pub async fn approve_and_apply(
             None,
             Some(approved_by),
         )
-        .await?;
+        .await?
+    {
+        return Err(DomainError::Conflict(
+            "the substitution was withdrawn meanwhile".into(),
+        ));
+    }
     let substitution = reload(state, substitution_id).await?;
     dispatch(state, &substitution).await?;
     broadcast_lineup_update(state, substitution.match_id);
     Ok(())
+}
+
+/// Put the substitutions back on the server after a MatchZy backup restore.
+///
+/// A backup carries the roster MatchZy had at that round, so anyone added
+/// (or taken off) since is lost on restore. One roster edit re-adds every
+/// substitute who is on the server and removes every player an applied
+/// substitution took out. Returns a note for the admin, `None` when there
+/// was nothing to re-apply.
+pub async fn reapply_after_restore(
+    state: &AppState,
+    reservation: &ServerReservation,
+    server_id: portal_core::ids::GameServerId,
+) -> Option<String> {
+    let match_ = get_match(state, reservation.match_id).await.ok()?;
+    let subs = state
+        .match_substitution_repo
+        .list_effective_by_match(match_.id)
+        .await
+        .ok()?;
+    if subs.is_empty() {
+        return None;
+    }
+    let mut listed: Vec<(TournamentRegistrationId, &str, Vec<PlayerId>)> = Vec::new();
+    for (reg, team) in [
+        (match_.participant1_registration_id, "team1"),
+        (match_.participant2_registration_id, "team2"),
+    ] {
+        let Some(reg) = reg else { continue };
+        let mut players = roster_player_ids(state, reg).await.ok()?;
+        fold_substitutions(&mut players, reg, &subs);
+        listed.push((reg, team, players));
+    }
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    let mut seen_in = HashSet::new();
+    let mut seen_out = HashSet::new();
+    for sub in &subs {
+        if let Some(player_in) = sub.player_in_id
+            && sub.in_applied_at.is_some()
+            && seen_in.insert(player_in)
+            && let Some((_, team, _)) = listed.iter().find(|(reg, _, players)| {
+                *reg == sub.registration_id && players.contains(&player_in)
+            })
+            && let Ok(Some((steam64, name))) = steam64_of(state, player_in).await
+        {
+            add.push((steam64, (*team).to_string(), name));
+        }
+        if let Some(out) = sub.player_out_id
+            && sub.status == SubstitutionStatus::Applied
+            && seen_out.insert(out)
+            && !listed.iter().any(|(_, _, players)| players.contains(&out))
+            && let Ok(Some((steam64, _))) = steam64_of(state, out).await
+        {
+            remove.push(steam64);
+        }
+    }
+    if add.is_empty() && remove.is_empty() {
+        return None;
+    }
+    let (adds, removes) = (add.len(), remove.len());
+    let outcome = state
+        .agent_manager
+        .send_command(server_id, AgentCommand::RosterEdit { remove, add })
+        .await;
+    let note = match outcome {
+        Ok(result) if result.ok => {
+            let output = result.output.unwrap_or_default();
+            match classify_matchzy_reply(&output) {
+                MatchzyReply::NoMatch | MatchzyReply::Refused | MatchzyReply::Halftime => format!(
+                    "The backup's roster replaced the substitutions and MatchZy refused to put \
+                     them back ({}). Run the roster check and re-add them.",
+                    first_line(&output)
+                ),
+                _ => format!(
+                    "Re-applied the substitutions the backup predates ({adds} added, {removes} \
+                     removed)."
+                ),
+            }
+        }
+        Ok(result) => format!(
+            "The substitutions could not be re-applied after the restore ({}). Run the roster \
+             check and re-add them.",
+            result
+                .error
+                .or(result.output)
+                .unwrap_or_else(|| "refused".into())
+        ),
+        Err(e) => format!(
+            "The substitutions could not be re-applied after the restore ({e}). Run the roster \
+             check and re-add them."
+        ),
+    };
+    tracing::info!(match_id = %match_.id, adds, removes, %note, "substitutions after backup restore");
+    broadcast_lineup_update(state, match_.id);
+    Some(note)
 }
 
 // =============================================================================
@@ -1233,6 +1740,55 @@ pub fn parse_console_roster_command(command: &str) -> Option<ConsoleRosterComman
     }
 }
 
+/// What MatchZy's console reply to a roster command says happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchzyReply {
+    /// "Player … added to team1 successfully" / "… removed successfully".
+    Confirmed,
+    /// Refused during halftime; retry later.
+    Halftime,
+    /// No match is loaded on the server.
+    NoMatch,
+    /// Valid, but nothing changed: already on a team, not on one, or a bad
+    /// Steam ID.
+    NotApplied,
+    /// Malformed: unknown team, usage line, unknown command.
+    Refused,
+    /// No recognisable reply (RCON may not carry it back).
+    Unknown,
+}
+
+/// Classify MatchZy's reply to `matchzy_addplayer`/`matchzy_removeplayer`.
+#[must_use]
+pub fn classify_matchzy_reply(output: &str) -> MatchzyReply {
+    let o = output.to_ascii_lowercase();
+    if o.contains("halftime") {
+        MatchzyReply::Halftime
+    } else if o.contains("no match") {
+        MatchzyReply::NoMatch
+    } else if o.contains("unknown team") || o.contains("usage:") || o.contains("unknown command") {
+        MatchzyReply::Refused
+    } else if o.contains("failed to")
+        || o.contains("already on a team")
+        || o.contains("not on a team")
+        || o.contains("invalid steam")
+    {
+        MatchzyReply::NotApplied
+    } else if o.contains("successfully") {
+        MatchzyReply::Confirmed
+    } else {
+        MatchzyReply::Unknown
+    }
+}
+
+fn first_line(output: &str) -> &str {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no reply")
+}
+
 /// Record a raw console roster command as an admin substitution.
 ///
 /// Run for a line the server accepted, so a Reload keeps it and the audit
@@ -1252,10 +1808,27 @@ pub async fn record_console_roster_command(
                 .into(),
         );
     };
-    if output.to_ascii_lowercase().contains("halftime") {
-        return Some("MatchZy refused it during halftime; nothing was recorded.".into());
+    let reply = classify_matchzy_reply(output);
+    match reply {
+        MatchzyReply::Halftime => {
+            return Some("MatchZy refused it during halftime; nothing was recorded.".into());
+        }
+        MatchzyReply::NoMatch | MatchzyReply::NotApplied | MatchzyReply::Refused => {
+            return Some(format!(
+                "MatchZy did not apply it ({}); nothing was recorded.",
+                first_line(output)
+            ));
+        }
+        MatchzyReply::Confirmed | MatchzyReply::Unknown => {}
     }
-    match record_console(state, reservation, admin, command, parsed).await {
+    let confirmed = reply == MatchzyReply::Confirmed;
+    let lock = match MatchLock::acquire(state, reservation.match_id).await {
+        Ok(lock) => lock,
+        Err(e) => return Some(format!("The roster change was not recorded: {e}")),
+    };
+    let recorded = record_console(state, reservation, admin, command, parsed, confirmed).await;
+    lock.release().await;
+    match recorded {
         Ok(note) => Some(note),
         Err(e) => {
             tracing::warn!(reservation_id = %reservation.id, error = %e,
@@ -1271,6 +1844,7 @@ async fn record_console(
     admin: UserId,
     command: &str,
     parsed: ConsoleRosterCommand,
+    confirmed: bool,
 ) -> Result<String, DomainError> {
     let match_ = get_match(state, reservation.match_id).await?;
     let (Some(reg1), Some(reg2)) = (
@@ -1327,7 +1901,8 @@ async fn record_console(
             player_out_id: out,
             player_in_id: player_in,
             from_game_number,
-            status: SubstitutionStatus::Applied,
+            // Marked applied (with its timestamp) right after the insert.
+            status: SubstitutionStatus::Pending,
             requested_by: admin,
             reason: Some(format!("console: {command}")),
             warnings: vec![],
@@ -1339,6 +1914,7 @@ async fn record_console(
             .match_substitution_repo
             .mark_applied(created.id, Utc::now())
             .await
+            .map(|_| ())
     };
 
     let note = match parsed {
@@ -1357,8 +1933,17 @@ async fn record_console(
                 ));
             }
             if let Some(other) = current {
-                // Moved between sides: record the removal first so no
-                // config lists them twice.
+                // A move between sides. MatchZy refuses to add a player who
+                // is still on a team, so only its confirmation proves the
+                // move happened.
+                if !confirmed {
+                    return Ok(format!(
+                        "MatchZy did not confirm moving {} to the other side, so nothing was \
+                         recorded. Run the roster check, then fix it from the match page.",
+                        player.display_name
+                    ));
+                }
+                // Record the removal first so no config lists them twice.
                 record(create(
                     other,
                     SubstitutionKind::Remove,
@@ -1481,6 +2066,7 @@ pub async fn substitution_candidates(
     registration_id: TournamentRegistrationId,
     query: &str,
     limit: i64,
+    is_admin: bool,
 ) -> Result<Vec<SubstitutionCandidate>, DomainError> {
     let match_ = get_match(state, match_id).await?;
     let (Some(reg1), Some(reg2)) = (
@@ -1515,31 +2101,30 @@ pub async fn substitution_candidates(
         .player_service
         .search_players(&filters, limit, 0)
         .await?;
+    // Everything but the player is the same for every row: load it once.
+    let ctx = IncomingContext::load(
+        state,
+        &match_,
+        &tournament,
+        registration_id,
+        opponent_id,
+        reservation.as_ref(),
+    )
+    .await?;
     let mut out = Vec::with_capacity(found.players.len());
     for player in found.players {
         let has_steam = has_steam(player.steam_id.as_deref());
-        let blocked = if has_steam {
-            match check_incoming(
-                state,
-                &match_,
-                &tournament,
-                registration_id,
-                opponent_id,
-                reservation.as_ref(),
-                player.id,
-            )
-            .await
-            {
-                Ok(check) => check
-                    .conflict
-                    .or_else(|| (!check.blocks.is_empty()).then(|| check.blocks.join("; "))),
-                Err(e) => Some(e.to_string()),
-            }
-        } else {
-            Some(format!(
-                "{} has no linked Steam ID, so the server cannot let them in",
-                player.display_name
-            ))
+        let blocked = match check_incoming_with(state, &ctx, &player).await {
+            Ok(check) => check.conflict.or_else(|| {
+                let shown = if is_admin {
+                    check.blocks
+                } else {
+                    check.public_blocks
+                };
+                (!shown.is_empty()).then(|| shown.join("; "))
+            }),
+            Err(DomainError::InvalidState(why)) => Some(why),
+            Err(e) => return Err(e),
         };
         out.push(SubstitutionCandidate {
             player_id: player.id,
@@ -1594,6 +2179,34 @@ mod tests {
             parse_console_roster_command("matchzy_addplayer 76561198000000001"),
             None
         );
+    }
+
+    #[test]
+    fn classifies_matchzy_replies() {
+        use MatchzyReply::*;
+        for (out, want) in [
+            ("Player Kongu added to team2 successfully!", Confirmed),
+            ("Player 76561198000000001 removed successfully!", Confirmed),
+            ("No match is setup!", NoMatch),
+            (
+                "Cannot add players during halftime. Please wait until the next round starts.",
+                Halftime,
+            ),
+            ("Unknown team: must be one of team1, team2, spec", Refused),
+            (
+                "Usage: matchzy_addplayer <steam64> <team1|team2|spec> \"<name>\"",
+                Refused,
+            ),
+            (
+                "Failed to add player Kongu to team1. They may already be on a team or you \
+                 provided an invalid Steam ID.",
+                NotApplied,
+            ),
+            ("", Unknown),
+            ("ran: matchzy_addplayer 1 team1", Unknown),
+        ] {
+            assert_eq!(classify_matchzy_reply(out), want, "{out}");
+        }
     }
 
     #[test]

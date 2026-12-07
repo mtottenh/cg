@@ -463,7 +463,10 @@ async fn test_opposing_roster_and_elo_cap_block() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body["detail"].as_str().unwrap().contains("1000"), "{body}");
+    // Captains are told the cap was broken, not the player's rating.
+    let detail = body["detail"].as_str().unwrap();
+    assert!(detail.contains("over the tournament rating cap"), "{body}");
+    assert!(!detail.contains("1500"), "{body}");
 
     // A captain cannot override; an admin can, and the override is noted.
     let (status, _) = add_sub(
@@ -511,6 +514,7 @@ async fn test_opposing_roster_and_elo_cap_block() {
     let rows = body["data"].as_array().unwrap();
     assert!(!rows.is_empty(), "{body}");
     assert!(rows.iter().all(|r| r["blocked"].is_string()), "{body}");
+    assert!(!body.to_string().contains("1500"), "{body}");
 }
 
 /// Under `admin_approval` a captain's add waits; approval applies it and a
@@ -877,5 +881,624 @@ async fn test_live_swap_removes_at_round_end() {
         substitution(&app, &s.match_id, &id).await["status"],
         "applied"
     );
+    agent.close().await;
+}
+
+async fn sql(app: &TestApp, query: &str, id: Uuid) {
+    sqlx::query(query)
+        .bind(id)
+        .execute(app.pool())
+        .await
+        .unwrap();
+}
+
+/// A team-2 add while live goes to `team2` on the server.
+#[tokio::test]
+async fn test_team2_side_add_mid_match() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Team2 box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_b.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["registration_id"], s.fx.reg_b_id.to_string());
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    assert_eq!(edits[0]["args"]["add"][0]["team"], "team2");
+    let config = config_now(&state, &s, &reservation).await;
+    assert!(team_steams(&config, "team2").contains(&s.sub_steam));
+    assert!(!team_steams(&config, "team1").contains(&s.sub_steam));
+    agent.close().await;
+}
+
+/// On a PUG side every member gets `Player` from the veto check; only the
+/// captain may add substitutes or search for them.
+#[tokio::test]
+async fn test_pug_member_cannot_add_substitutes() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let adhoc: Uuid = sqlx::query_scalar(
+        "INSERT INTO tournament_adhoc_teams (tournament_id, name) VALUES ($1, 'Pug A') RETURNING id",
+    )
+    .bind(s.fx.tournament_id)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    for (player, captain) in [
+        (s.fx.team_a.captain.player_id, true),
+        (s.fx.team_a.member.player_id, false),
+    ] {
+        sqlx::query(
+            "INSERT INTO tournament_adhoc_team_members (adhoc_team_id, player_id, is_captain) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(adhoc)
+        .bind(player)
+        .bind(captain)
+        .execute(app.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE tournament_registrations SET team_season_id = NULL, adhoc_team_id = $2 \
+         WHERE id = $1",
+    )
+    .bind(s.fx.reg_a_id)
+    .bind(adhoc)
+    .execute(app.pool())
+    .await
+    .unwrap();
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id, "registration_id": s.fx.reg_a_id }),
+        &s.fx.team_a.member.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let response = app
+        .get_with_token(
+            &format!(
+                "/v1/matches/{}/substitutions/candidates?registration_id={}&q=kongu",
+                s.match_id, s.fx.reg_a_id
+            ),
+            &s.fx.team_a.member.token,
+        )
+        .await;
+    response.assert_status(StatusCode::FORBIDDEN);
+
+    // The PUG captain can.
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// A swap whose removal keeps failing leaves the substitute playing: the
+/// row stays `applying` with a note, the sub stays in every config, the
+/// side is told once, the sweep stops retrying and round ends keep trying.
+#[tokio::test]
+async fn test_swap_removal_failure_keeps_the_add() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Stuck swap box").await;
+    let script: crate::common::agent::FrameScript = Arc::new(|frame: &Value| {
+        let removes = frame["args"]["remove"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty());
+        if frame["cmd"] == "roster_edit" && removes {
+            (false, "rcon: connection refused".to_string())
+        } else {
+            (true, String::new())
+        }
+    });
+    let addr = app.start_server().await;
+    let agent = FakeAgent::connect_with(addr, &server_id, script).await;
+    agent.heartbeat("none", None).await;
+    let uri = format!("/v1/admin/game-servers/{server_id}");
+    wait_for(10, || async {
+        let body: Value = app.get_auth(&uri).await.json();
+        (body["data"]["agent_connected"] == true).then_some(())
+    })
+    .await;
+    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({
+            "kind": "swap",
+            "player_out_id": s.fx.team_a.member.player_id,
+            "player_in_id": s.sub.player_id
+        }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["player_in_on_server"], true);
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+
+    for _ in 0..substitution_flow::MAX_APPLY_ATTEMPTS {
+        substitution_flow::retry_applying_substitutions(
+            &state,
+            &reservation,
+            ApplyTrigger::RoundEnd,
+        )
+        .await;
+    }
+    let row = substitution(&app, &s.match_id, &id).await;
+    assert_eq!(row["status"], "applying", "{row}");
+    assert_eq!(row["attempts"], substitution_flow::MAX_APPLY_ATTEMPTS);
+    assert_eq!(row["player_in_on_server"], true);
+    assert!(
+        row["failure_reason"]
+            .as_str()
+            .unwrap()
+            .contains("the substitute is playing"),
+        "{row}"
+    );
+    // The sub is still in every config; the outgoing player is not.
+    let config = config_now(&state, &s, &reservation).await;
+    let team1 = team_steams(&config, "team1");
+    assert!(team1.contains(&s.sub_steam), "{config}");
+    assert!(!team1.contains(&steam_for(2)), "{config}");
+    // The sub keeps the connect details.
+    let body: Value = app
+        .get_with_token(&format!("/v1/matches/{}/server", s.match_id), &s.sub.token)
+        .await
+        .json();
+    assert_eq!(body["data"]["is_participant"], true);
+    // The side was told once.
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT dedupe_key) FROM notifications WHERE kind = 'substitution_failed'",
+    )
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
+
+    // The sweep leaves it alone; a round end tries again.
+    let before = agent.commands("roster_edit").len();
+    substitution_flow::sweep_applying(&state).await;
+    assert_eq!(agent.commands("roster_edit").len(), before);
+    substitution_flow::retry_applying_substitutions(&state, &reservation, ApplyTrigger::RoundEnd)
+        .await;
+    agent.wait_for_commands("roster_edit", before + 1).await;
+    agent.close().await;
+}
+
+/// A backup restore brings back the roster MatchZy saved; the portal puts
+/// the substitutions back on top with one roster edit.
+#[tokio::test]
+async fn test_backup_restore_reapplies_substitutions() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Restore box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+
+    // An add on team 1 and a short on team 2.
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "kind": "remove", "player_out_id": s.fx.team_b.member.player_id }),
+        &s.fx.team_b.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    substitution_flow::retry_applying_substitutions(&state, &reservation, ApplyTrigger::RoundEnd)
+        .await;
+
+    let mid = reservation.matchzy_id;
+    let status = app
+        .post_bytes_with_headers(
+            "/v1/gameserver/backups",
+            br#"{"round": 3}"#.to_vec(),
+            &[
+                ("authorization", &format!("Bearer {EVENT_TOKEN}")),
+                ("matchzy-filename", &format!("matchzy_{mid}_0_round03.json")),
+                ("matchzy-matchid", &mid.to_string()),
+                ("matchzy-mapnumber", "0"),
+                ("matchzy-roundnumber", "3"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    agent.clear();
+
+    let response = app
+        .post_json(
+            &format!("/v1/matches/{}/server/restore", s.match_id),
+            &json!({}),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    let body: Value = response.json();
+    assert!(
+        body["data"]["substitutes_note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Re-applied"),
+        "{body}"
+    );
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    assert_eq!(edits[0]["args"]["add"][0]["steamid64"], s.sub_steam);
+    assert_eq!(edits[0]["args"]["add"][0]["team"], "team1");
+    assert_eq!(edits[0]["args"]["remove"], json!([steam_for(4)]));
+    // It came after the backup load.
+    let cmds: Vec<String> = agent
+        .frames()
+        .iter()
+        .filter_map(|f| f["cmd"].as_str().map(str::to_string))
+        .collect();
+    let load = cmds.iter().position(|c| c == "load_backup").unwrap();
+    let edit = cmds.iter().position(|c| c == "roster_edit").unwrap();
+    assert!(load < edit, "{cmds:?}");
+    agent.close().await;
+}
+
+/// Two captains adding the same player at the same moment: one wins, the
+/// other is told the player is on the other side.
+#[tokio::test]
+async fn test_concurrent_adds_cannot_list_a_player_on_both_sides() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    for i in 0..3_u64 {
+        let player = new_user(&app, &format!("racer_{i}")).await;
+        link_steam(&app, player.player_id, &steam_for(1000 + i)).await;
+        let body = json!({ "player_in_id": player.player_id });
+        let (a, b) = tokio::join!(
+            add_sub(&app, &s.match_id, body.clone(), &s.fx.team_a.captain.token),
+            add_sub(&app, &s.match_id, body.clone(), &s.fx.team_b.captain.token),
+        );
+        let created = [a.0, b.0]
+            .iter()
+            .filter(|st| **st == StatusCode::CREATED)
+            .count();
+        assert_eq!(created, 1, "{a:?} {b:?}");
+        assert!([a.0, b.0].contains(&StatusCode::CONFLICT), "{a:?} {b:?}");
+    }
+}
+
+/// Under `admin_approval` the checks run again on approval: a player who
+/// joined the other side's roster (or was banned) since the request is
+/// refused.
+#[tokio::test]
+async fn test_approval_rechecks_the_incoming_player() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(
+        &app,
+        &state,
+        json!({ "game_server": { "substitution_policy": "admin_approval" } }),
+    )
+    .await;
+    let mut ids = Vec::new();
+    for (name, steam) in [("joins_b", 71), ("gets_banned", 72)] {
+        let player = new_user(&app, name).await;
+        link_steam(&app, player.player_id, &steam_for(steam)).await;
+        let (status, body) = add_sub(
+            &app,
+            &s.match_id,
+            json!({ "player_in_id": player.player_id }),
+            &s.fx.team_a.captain.token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["data"]["status"], "awaiting_approval");
+        ids.push((player, body["data"]["id"].as_str().unwrap().to_string()));
+    }
+    // One joins team B's roster, the other is suspended.
+    LeagueTeamMemberBuilder::new()
+        .team_season_id(s.fx.team_b.team_season_id)
+        .player_id(ids[0].0.player_id)
+        .player()
+        .build_persisted(app.pool())
+        .await;
+    sql(
+        &app,
+        "UPDATE users SET status = 'suspended' WHERE id = $1",
+        ids[1].0.user_id,
+    )
+    .await;
+
+    let approve = |id: &str| format!("/v1/matches/{}/substitutions/{id}/approve", s.match_id);
+    let response = app
+        .post_with_token(&approve(&ids[0].1), &s.fx.tokens.admin)
+        .await;
+    response.assert_status(StatusCode::CONFLICT);
+    let response = app
+        .post_with_token(&approve(&ids[1].1), &s.fx.tokens.admin)
+        .await;
+    response.assert_status(StatusCode::BAD_REQUEST);
+    for (_, id) in &ids {
+        assert_eq!(
+            substitution(&app, &s.match_id, id).await["status"],
+            "awaiting_approval"
+        );
+    }
+}
+
+/// Once the result is in, captains cannot change the lineup; an admin can
+/// with a reason. Banned or suspended players cannot be added at all.
+#[tokio::test]
+async fn test_closed_match_states_and_barred_players() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+
+    // Suspended account.
+    sql(
+        &app,
+        "UPDATE users SET status = 'suspended' WHERE id = $1",
+        s.sub.user_id,
+    )
+    .await;
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("banned or suspended"),
+        "{body}"
+    );
+    sql(
+        &app,
+        "UPDATE users SET status = 'active' WHERE id = $1",
+        s.sub.user_id,
+    )
+    .await;
+
+    // A tournament ban, even for an admin with an override.
+    sqlx::query(
+        "INSERT INTO bans (user_id, ban_type, reason, scope_type, scope_id) \
+         VALUES ($1, 'tournament', 'smurfing', 'tournament', $2)",
+    )
+    .bind(s.sub.user_id)
+    .bind(s.fx.tournament_id)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({
+            "player_in_id": s.sub.player_id,
+            "registration_id": s.fx.reg_a_id,
+            "override_rules": true,
+            "reason": "try anyway"
+        }),
+        &s.fx.tokens.admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    sql(
+        &app,
+        "UPDATE bans SET lifted_at = NOW() WHERE user_id = $1",
+        s.sub.user_id,
+    )
+    .await;
+
+    for match_status in ["awaiting_result", "disputed"] {
+        sqlx::query("UPDATE tournament_matches SET status = $2 WHERE id = $1")
+            .bind(s.fx.match_id)
+            .bind(match_status)
+            .execute(app.pool())
+            .await
+            .unwrap();
+        let (status, body) = add_sub(
+            &app,
+            &s.match_id,
+            json!({ "player_in_id": s.sub.player_id }),
+            &s.fx.team_a.captain.token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{match_status}: {body}");
+        let (status, body) = add_sub(
+            &app,
+            &s.match_id,
+            json!({ "player_in_id": s.sub.player_id, "registration_id": s.fx.reg_a_id }),
+            &s.fx.tokens.admin,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{match_status}: {body}");
+        assert!(
+            body["detail"].as_str().unwrap().contains("reason"),
+            "{body}"
+        );
+    }
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({
+            "player_in_id": s.sub.player_id,
+            "registration_id": s.fx.reg_a_id,
+            "reason": "played map 2 for them; correcting the record"
+        }),
+        &s.fx.tokens.admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// Status changes only happen from the states that lead there: a cancel
+/// after the row was applied (or an apply after a cancel) is a no-op.
+#[tokio::test]
+async fn test_status_changes_are_guarded() {
+    use portal_core::types::SubstitutionStatus;
+    use portal_domain::repositories::MatchSubstitutionRepository as _;
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let (_, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(body["data"]["status"], "applied");
+    let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    let repo = &state.match_substitution_repo;
+    assert!(
+        !repo
+            .set_status(id, SubstitutionStatus::Cancelled, None, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .set_status(id, SubstitutionStatus::Failed, None, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        substitution(&app, &s.match_id, &id.to_string()).await["status"],
+        "applied"
+    );
+
+    // Cancelled first: a late apply does nothing.
+    let other = new_user(&app, "late_apply").await;
+    link_steam(&app, other.player_id, &steam_for(61)).await;
+    sqlx::query("UPDATE tournaments SET settings = jsonb_set(settings, '{game_server,substitution_policy}', '\"admin_approval\"') WHERE id = $1")
+        .bind(s.fx.tournament_id)
+        .execute(app.pool())
+        .await
+        .unwrap();
+    let (_, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": other.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(body["data"]["status"], "awaiting_approval", "{body}");
+    let rid: portal_core::ids::MatchSubstitutionId =
+        body["data"]["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        repo.set_status(rid, SubstitutionStatus::Cancelled, None, None)
+            .await
+            .unwrap()
+    );
+    assert!(!repo.mark_applied(rid, Utc::now()).await.unwrap());
+    assert!(
+        !repo
+            .set_status(rid, SubstitutionStatus::Pending, None, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        substitution(&app, &s.match_id, &rid.to_string()).await["status"],
+        "cancelled"
+    );
+}
+
+/// MatchZy's error replies are not recorded; a move between sides is only
+/// recorded when MatchZy confirms it.
+#[tokio::test]
+async fn test_console_records_only_what_matchzy_applied() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Picky box").await;
+    let sub_steam = s.sub_steam.clone();
+    let member_steam = steam_for(2);
+    let script: Script = Arc::new(move |line: &str| {
+        if line.contains(&sub_steam) {
+            (true, "No match is setup!".to_string())
+        } else if line.starts_with("matchzy_addplayer") && line.contains(&member_steam) {
+            if line.contains("team2") && line.contains("Confirm") {
+                (
+                    true,
+                    "Player Confirm added to team2 successfully!".to_string(),
+                )
+            } else {
+                (true, String::new())
+            }
+        } else {
+            (true, format!("ran: {line}"))
+        }
+    });
+    let agent = connect_agent(&mut app, &server_id, script).await;
+    let _reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let run = |command: String| {
+        let app = &app;
+        let server_id = server_id.clone();
+        async move {
+            let response = app
+                .post_json(
+                    &format!("/v1/admin/game-servers/{server_id}/command"),
+                    &json!({ "command": command }),
+                )
+                .await;
+            response.assert_status(StatusCode::OK);
+            let body: Value = response.json();
+            body["data"]["substitution_note"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        }
+    };
+
+    let note = run(format!("matchzy_addplayer {} team1 \"Kongu\"", s.sub_steam)).await;
+    assert!(
+        note.contains("did not apply") && note.contains("No match"),
+        "{note}"
+    );
+
+    // Team A's member moved to team 2 without a confirmation: not recorded.
+    let note = run(format!(
+        "matchzy_addplayer {} team2 \"Quiet\"",
+        steam_for(2)
+    ))
+    .await;
+    assert!(note.contains("did not confirm"), "{note}");
+    let rows: Value = app
+        .get_auth(&format!("/v1/matches/{}/substitutions", s.match_id))
+        .await
+        .json();
+    assert_eq!(rows["data"].as_array().unwrap().len(), 0, "{rows}");
+
+    // Confirmed: recorded as a removal from A and an add to B.
+    let note = run(format!(
+        "matchzy_addplayer {} team2 \"Confirm\"",
+        steam_for(2)
+    ))
+    .await;
+    assert!(note.starts_with("Recorded"), "{note}");
+    let rows: Value = app
+        .get_auth(&format!("/v1/matches/{}/substitutions", s.match_id))
+        .await
+        .json();
+    let kinds: Vec<&str> = rows["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["remove", "add"], "{rows}");
     agent.close().await;
 }

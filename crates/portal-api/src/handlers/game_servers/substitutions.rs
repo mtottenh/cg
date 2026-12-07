@@ -364,11 +364,16 @@ pub async fn cancel_substitution(
             "the player is already on the server; take them out with a new request instead",
         ));
     }
-    state
+    if !state
         .match_substitution_repo
         .set_status(substitution.id, SubstitutionStatus::Cancelled, None, None)
         .await
-        .map_err(ApiError::from)?;
+        .map_err(ApiError::from)?
+    {
+        return Err(ApiError::conflict(
+            "the substitution reached the server (or was settled) meanwhile; reload and check",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -457,7 +462,7 @@ pub async fn reject_substitution(
             "only substitutions not yet on the server can be rejected",
         ));
     }
-    state
+    if !state
         .match_substitution_repo
         .set_status(
             substitution.id,
@@ -466,7 +471,12 @@ pub async fn reject_substitution(
             Some(auth.user_id),
         )
         .await
-        .map_err(ApiError::from)?;
+        .map_err(ApiError::from)?
+    {
+        return Err(ApiError::conflict(
+            "the substitution reached the server (or was settled) meanwhile; reload and check",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -583,11 +593,11 @@ pub async fn substitution_candidates(
         .map_err(|_| ApiError::bad_request("invalid registration_id"))?;
     let is_admin = is_match_admin(&state, &perm_checker, &auth, match_id).await;
     if !is_admin
-        && state
+        && !state
             .veto_authorization_service
             .can_act_for_registration(registration_id, auth.user_id, auth.player_id)
             .await
-            .is_err()
+            .is_ok_and(substitution_flow::manages_lineup)
     {
         return Err(ApiError::forbidden(
             "only the side's captain (or a veto delegate) can search for substitutes",
@@ -597,10 +607,16 @@ pub async fn substitution_candidates(
     if q.chars().count() < 2 {
         return Ok(Json(DataResponse::new(Vec::new(), request_id)));
     }
-    let found =
-        substitution_flow::substitution_candidates(&state, match_id, registration_id, q, 15)
-            .await
-            .map_err(ApiError::from)?;
+    let found = substitution_flow::substitution_candidates(
+        &state,
+        match_id,
+        registration_id,
+        q,
+        15,
+        is_admin,
+    )
+    .await
+    .map_err(ApiError::from)?;
     let response = found
         .into_iter()
         .map(|c| SubstitutionCandidateResponse {

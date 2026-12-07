@@ -965,7 +965,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
             title: "Substitution failed".to_string(),
             body: format!(
                 "The game server did not take the substitution of {player_name} for {fixture} \
-                 (round {round}): {reason}. Ask an organiser to add them."
+                 (round {round}): {reason}. Ask an organiser to sort it out."
             ),
             dedupe_key: format!("sub_failed:{substitution_id}"),
             channel_key: None,

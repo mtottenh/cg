@@ -496,6 +496,22 @@ pub struct CreateMatchSubstitution {
     pub warnings: Vec<String>,
 }
 
+/// The states a substitution may move to `to` from. Cancelling and
+/// rejecting also need the incoming player not to be on the server yet
+/// (the repository checks `in_applied_at`).
+#[must_use]
+pub const fn substitution_status_sources(to: SubstitutionStatus) -> &'static [&'static str] {
+    match to {
+        SubstitutionStatus::Pending => &["awaiting_approval"],
+        SubstitutionStatus::Applying | SubstitutionStatus::Failed => &["pending", "applying"],
+        SubstitutionStatus::Applied => &["pending", "applying"],
+        SubstitutionStatus::Cancelled | SubstitutionStatus::Rejected => {
+            &["pending", "awaiting_approval", "applying"]
+        }
+        SubstitutionStatus::AwaitingApproval => &[],
+    }
+}
+
 /// Repository for mid-series substitutions (§6.8).
 #[async_trait]
 pub trait MatchSubstitutionRepository: Send + Sync + 'static {
@@ -535,12 +551,13 @@ pub trait MatchSubstitutionRepository: Send + Sync + 'static {
     ) -> Result<i32, DomainError>;
 
     /// The incoming player is on the server (a swap may still be waiting
-    /// for its removal half).
+    /// for its removal half). Only an `applying` row; `false` when the row
+    /// was withdrawn meanwhile.
     async fn mark_in_applied(
         &self,
         id: MatchSubstitutionId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 
     /// Point an unapplied substitution at a (new) reservation.
     async fn set_reservation(
@@ -558,19 +575,23 @@ pub trait MatchSubstitutionRepository: Send + Sync + 'static {
         reservation_id: ServerReservationId,
     ) -> Result<Vec<MatchSubstitution>, DomainError>;
 
+    /// Move a row to `status`, only from the states that may lead there
+    /// (see [`substitution_status_sources`]). `false` when the row was not
+    /// in one of them: a cancel, reject or apply got there first.
     async fn set_status(
         &self,
         id: MatchSubstitutionId,
         status: SubstitutionStatus,
         failure_reason: Option<&str>,
         approved_by: Option<UserId>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 
+    /// Mark a `pending`/`applying` row applied; `false` when it was not.
     async fn mark_applied(
         &self,
         id: MatchSubstitutionId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 }
 
 /// A new audit row for an admin console command.

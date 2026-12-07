@@ -2191,12 +2191,14 @@ pub use crate::substitution_flow::{
 /// Restore a round backup onto the reservation's server (admin, Phase 4).
 ///
 /// Picks the newest backup at or before `before_round` (or the latest),
-/// mints a fresh config token, and drives `matchzy_loadbackup_url`.
+/// mints a fresh config token, and drives `matchzy_loadbackup_url`. The
+/// backup carries its own roster, so the match's substitutions are then
+/// re-applied; returns the file and a note on that.
 pub async fn restore_backup(
     state: &AppState,
     match_id: TournamentMatchId,
     before_round: Option<i32>,
-) -> Result<String, DomainError> {
+) -> Result<(String, Option<String>), DomainError> {
     use crate::websocket::agent_manager::AgentCommand;
     use portal_domain::repositories::ServerEventRepository;
 
@@ -2251,7 +2253,9 @@ pub async fn restore_backup(
         )
         .await?;
     if outcome.ok {
-        Ok(filename)
+        let note =
+            crate::substitution_flow::reapply_after_restore(state, &reservation, server_id).await;
+        Ok((filename, note))
     } else {
         Err(DomainError::Conflict(
             outcome

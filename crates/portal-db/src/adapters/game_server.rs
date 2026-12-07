@@ -23,7 +23,7 @@ use portal_domain::repositories::{
     CreateAgentCertificate, CreateGameServer, CreateMatchSubstitution, CreateServerBooking,
     CreateServerEvent, CreateServerReservation, GameServerRepository, MatchSubstitutionRepository,
     RecordHeartbeat, ServerBookingRepository, ServerEventRepository, ServerReservationRepository,
-    UpdateGameServer,
+    UpdateGameServer, substitution_status_sources,
 };
 
 /// Explicit column list: `ip_address` must go through `host()` to come back
@@ -1597,17 +1597,17 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         &self,
         id: MatchSubstitutionId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
             "UPDATE match_substitutions SET in_applied_at = COALESCE(in_applied_at, $2), \
-             updated_at = NOW() WHERE id = $1",
+             updated_at = NOW() WHERE id = $1 AND status = 'applying'",
         )
         .bind(id.as_uuid())
         .bind(at)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     async fn set_reservation(
@@ -1659,41 +1659,51 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         status: SubstitutionStatus,
         failure_reason: Option<&str>,
         approved_by: Option<UserId>,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
+    ) -> Result<bool, DomainError> {
+        let sources: Vec<&str> = substitution_status_sources(status).to_vec();
+        // Withdrawing is only for rows whose player is not on the server.
+        let withdrawing = matches!(
+            status,
+            SubstitutionStatus::Cancelled | SubstitutionStatus::Rejected
+        );
+        let done = sqlx::query(
             "UPDATE match_substitutions SET status = $2, \
                 failure_reason = COALESCE($3, failure_reason), \
                 approved_by = COALESCE($4, approved_by), \
                 updated_at = NOW() \
-             WHERE id = $1",
+             WHERE id = $1 AND status = ANY($5) \
+               AND (NOT $6 OR in_applied_at IS NULL)",
         )
         .bind(id.as_uuid())
         .bind(status.to_string())
         .bind(failure_reason)
         .bind(approved_by.map(|u| u.as_uuid()))
+        .bind(&sources)
+        .bind(withdrawing)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     async fn mark_applied(
         &self,
         id: MatchSubstitutionId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
             "UPDATE match_substitutions SET status = 'applied', applied_at = $2, \
              in_applied_at = CASE WHEN player_in_id IS NULL THEN NULL \
                                   ELSE COALESCE(in_applied_at, $2) END, \
-             failure_reason = NULL, updated_at = NOW() WHERE id = $1",
+             failure_reason = NULL, updated_at = NOW() \
+             WHERE id = $1 AND status IN ('pending', 'applying')",
         )
         .bind(id.as_uuid())
         .bind(at)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 }
 

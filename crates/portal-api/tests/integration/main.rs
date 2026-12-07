@@ -26,6 +26,7 @@ mod lifecycle_automation;
 mod lifecycle_races;
 mod match_completion_saga;
 mod match_participants;
+mod match_substitutions;
 mod my_matches;
 mod notifications;
 mod notifications_delivery;

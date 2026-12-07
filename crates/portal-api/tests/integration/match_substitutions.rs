@@ -1,0 +1,881 @@
+//! Match substitutions (docs/match-substitutions-investigation.md): a
+//! captain adds a non-roster player mid-match or before it, the rule blocks
+//! (opposing roster, elo cap), `admin_approval`, raw console roster
+//! commands, bounded retries, the short-handed ready count, and swaps that
+//! wait for a round end.
+//!
+//! The "server" is a [`FakeAgent`]; the match is a two-team
+//! [`TwoTeamMatchFixture`] moved onto the CS2 game with linked Steam IDs.
+
+use crate::common::TestApp;
+use crate::common::agent::{FakeAgent, Script, wait_for};
+use axum::http::StatusCode;
+use chrono::{Duration, Utc};
+use portal_api::state::AppState;
+use portal_api::substitution_flow::{self, ApplyTrigger};
+use portal_core::ids::{ServerReservationId, TournamentMatchId};
+use portal_core::types::ReservationStatus;
+use portal_domain::entities::ServerReservation;
+use portal_domain::repositories::{
+    CreateServerReservation, ServerReservationRepository, TournamentMapPoolRepository,
+    TournamentMatchRepository, UpsertTournamentMapPool,
+};
+use portal_domain::services::game_server::hash_token;
+use portal_test::prelude::*;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const EVENT_TOKEN: &str = "cgm_sub_event_token";
+
+struct Setup {
+    fx: TwoTeamMatchFixture,
+    match_id: String,
+    /// A registered player on neither team, Steam linked.
+    sub: UserFixture,
+    sub_steam: String,
+}
+
+fn steam_for(n: u64) -> String {
+    (76_561_198_000_000_000_u64 + n).to_string()
+}
+
+async fn link_steam(app: &TestApp, player_id: Uuid, steam: &str) {
+    sqlx::query("UPDATE players SET steam_id = $2, steam_id_64 = $3 WHERE id = $1")
+        .bind(player_id)
+        .bind(steam)
+        .bind(steam.parse::<i64>().unwrap())
+        .execute(app.pool())
+        .await
+        .unwrap();
+}
+
+async fn new_user(app: &TestApp, name: &str) -> UserFixture {
+    let user = UserBuilder::new()
+        .username(name)
+        .build_persisted(app.pool())
+        .await;
+    UserFixture {
+        user_id: user.id,
+        player_id: user.id,
+        token: create_test_token(user.id, user.id, name, TEST_JWT_SECRET),
+    }
+}
+
+/// Two teams on the CS2 game, every player Steam-linked, a map pool, and
+/// `game_server` settings merged with `extra`.
+async fn setup(app: &TestApp, state: &AppState, extra: Value) -> Setup {
+    let fx = TwoTeamMatchFixture::new(app.pool(), TEST_JWT_SECRET).await;
+    let cs2 = get_game_id(app.pool(), "cs2").await;
+    let mut settings = json!({ "game_server": { "enabled": true } });
+    if let Some(obj) = extra.as_object() {
+        for (k, v) in obj {
+            if k == "game_server" {
+                for (gk, gv) in v.as_object().unwrap() {
+                    settings["game_server"][gk] = gv.clone();
+                }
+            } else {
+                settings[k] = v.clone();
+            }
+        }
+    }
+    sqlx::query("UPDATE tournaments SET game_id = $2, settings = $3 WHERE id = $1")
+        .bind(fx.tournament_id)
+        .bind(cs2)
+        .bind(&settings)
+        .execute(app.pool())
+        .await
+        .unwrap();
+    state
+        .tournament_map_pool_repo
+        .upsert(UpsertTournamentMapPool {
+            tournament_id: fx.tournament_id.into(),
+            stage_id: None,
+            maps: vec!["de_dust2".into(), "de_mirage".into(), "de_nuke".into()],
+            veto_format_id: None,
+        })
+        .await
+        .unwrap();
+    for (i, p) in [
+        fx.team_a.captain.player_id,
+        fx.team_a.member.player_id,
+        fx.team_b.captain.player_id,
+        fx.team_b.member.player_id,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        link_steam(app, p, &steam_for(i as u64 + 1)).await;
+    }
+    let sub = new_user(app, "kongu_sub").await;
+    let sub_steam = steam_for(99);
+    link_steam(app, sub.player_id, &sub_steam).await;
+    Setup {
+        match_id: fx.match_id.to_string(),
+        fx,
+        sub,
+        sub_steam,
+    }
+}
+
+async fn create_server(app: &TestApp, name: &str) -> String {
+    let game_id = get_game_id(app.pool(), "cs2").await.to_string();
+    let response = app
+        .post_json(
+            "/v1/admin/game-servers",
+            &json!({
+                "name": name, "game_id": game_id, "ip_address": "203.0.113.30",
+                "port": 27015, "region": "eu-west"
+            }),
+        )
+        .await;
+    response.assert_status(StatusCode::CREATED);
+    let body: Value = response.json();
+    body["data"]["id"].as_str().unwrap().to_string()
+}
+
+fn ok_script() -> Script {
+    Arc::new(|line: &str| (true, format!("ran: {line}")))
+}
+
+async fn connect_agent(app: &mut TestApp, server_id: &str, script: Script) -> FakeAgent {
+    let addr = app.start_server().await;
+    let agent = FakeAgent::connect(addr, server_id, script).await;
+    agent.heartbeat("none", None).await;
+    let uri = format!("/v1/admin/game-servers/{server_id}");
+    wait_for(10, || async {
+        let body: Value = app.get_auth(&uri).await.json();
+        (body["data"]["agent_connected"] == true).then_some(())
+    })
+    .await;
+    agent
+}
+
+/// A reservation on the agent's server holding the config the portal would
+/// build now, moved to `status`.
+async fn reserve(state: &AppState, s: &Setup, status: ReservationStatus) -> ServerReservation {
+    let match_id: TournamentMatchId = s.match_id.parse().unwrap();
+    let game_id = get_game_id(&state.db_pool, "cs2").await;
+    let reservation = state
+        .server_reservation_repo
+        .create_pending(CreateServerReservation {
+            id: ServerReservationId::new(),
+            match_id,
+            kind: portal_core::types::ReservationKind::Match,
+            connect_password: "pw98765432".into(),
+            gotv_password: None,
+            config_token_hash: hash_token("cfg"),
+            event_token_hash: hash_token(EVENT_TOKEN),
+            config_token_expires_at: Utc::now() + Duration::minutes(15),
+        })
+        .await
+        .unwrap();
+    let (reservation, _server) = state
+        .server_reservation_repo
+        .allocate(
+            reservation.id,
+            game_id.into(),
+            s.fx.tournament_id.into(),
+            None,
+            Utc::now() - Duration::seconds(90),
+            Utc::now(),
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("the idle server is allocatable");
+    let config = config_now(state, s, &reservation).await;
+    state
+        .server_reservation_repo
+        .store_config(reservation.id, &config)
+        .await
+        .unwrap();
+    state
+        .server_reservation_repo
+        .set_status(reservation.id, status)
+        .await
+        .unwrap();
+    state
+        .server_reservation_repo
+        .find_by_id(reservation.id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The config the portal builds from the current effective lists.
+async fn config_now(state: &AppState, s: &Setup, reservation: &ServerReservation) -> Value {
+    let match_ = state
+        .tournament_match_repo
+        .find_by_id(s.match_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    portal_api::game_server_flow::build_config(state, &match_, reservation, EVENT_TOKEN)
+        .await
+        .expect("config builds")
+}
+
+fn team_steams(config: &Value, team: &str) -> Vec<String> {
+    config[team]["players"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect()
+}
+
+async fn add_sub(app: &TestApp, match_id: &str, body: Value, token: &str) -> (StatusCode, Value) {
+    let response = app
+        .post_json_with_token(
+            &format!("/v1/matches/{match_id}/substitutions"),
+            &body,
+            token,
+        )
+        .await;
+    let status = response.status;
+    (status, response.json())
+}
+
+async fn substitution(app: &TestApp, match_id: &str, id: &str) -> Value {
+    let body: Value = app
+        .get_auth(&format!("/v1/matches/{match_id}/substitutions"))
+        .await
+        .json();
+    body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .cloned()
+        .expect("substitution listed")
+}
+
+/// Tonight's incident: a captain adds a player from another team mid-match.
+/// The agent gets `roster_edit` with only an add, the sub sees the connect
+/// details, and every later config (Reload) lists them.
+#[tokio::test]
+async fn test_captain_adds_non_roster_sub_mid_match() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    // The sub is rostered on a third team in the league: still allowed.
+    let server_id = create_server(&app, "Sub box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    assert!(
+        !team_steams(reservation.match_config.as_ref().unwrap(), "team1").contains(&s.sub_steam)
+    );
+
+    // Before: the sub is not a participant.
+    let body: Value = app
+        .get_with_token(&format!("/v1/matches/{}/server", s.match_id), &s.sub.token)
+        .await
+        .json();
+    assert_eq!(body["data"]["is_participant"], false);
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["kind"], "add");
+    assert_eq!(body["data"]["source"], "captain");
+    assert_eq!(body["data"]["status"], "applied");
+    assert_eq!(body["data"]["player_in_name"], "kongu_sub");
+    assert!(body["data"]["player_out_id"].is_null());
+
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    assert_eq!(edits[0]["args"]["remove"], json!([]));
+    assert_eq!(edits[0]["args"]["add"][0]["steamid64"], s.sub_steam);
+    assert_eq!(edits[0]["args"]["add"][0]["team"], "team1");
+
+    // Connect details for the sub.
+    let body: Value = app
+        .get_with_token(&format!("/v1/matches/{}/server", s.match_id), &s.sub.token)
+        .await
+        .json();
+    assert_eq!(body["data"]["is_participant"], true);
+    assert_eq!(body["data"]["connect_password"], "pw98765432");
+
+    // Lineup: listed on team A alongside the whole roster.
+    let body: Value = app
+        .get_with_token(
+            &format!("/v1/matches/{}/substitutions/options", s.match_id),
+            &s.fx.team_a.captain.token,
+        )
+        .await
+        .json();
+    let side_a = &body["data"][0];
+    let active: Vec<&str> = side_a["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["display_name"].as_str().unwrap())
+        .collect();
+    assert!(active.contains(&"kongu_sub"), "{active:?}");
+    assert_eq!(side_a["active"].as_array().unwrap().len(), 3);
+
+    // A rebuilt config (Reload, re-queue) lists the sub; nobody was removed.
+    let config = config_now(&state, &s, &reservation).await;
+    let team1 = team_steams(&config, "team1");
+    assert!(team1.contains(&s.sub_steam));
+    assert!(team1.contains(&steam_for(1)) && team1.contains(&steam_for(2)));
+
+    // Adding them again: already in the match.
+    let (status, _) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A plain roster member cannot add anyone.
+    let other = new_user(&app, "second_sub").await;
+    link_steam(&app, other.player_id, &steam_for(77)).await;
+    let (status, _) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": other.player_id }),
+        &s.fx.team_a.member.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    agent.close().await;
+}
+
+/// Before the server exists, an add is applied at once and the first
+/// config built at veto completion lists the sub.
+#[tokio::test]
+async fn test_pre_match_add_is_in_the_first_config() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_b.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "applied");
+    assert_eq!(body["data"]["registration_id"], s.fx.reg_b_id.to_string());
+
+    // The first reservation's config (as request_assignment builds it).
+    let pending = state
+        .server_reservation_repo
+        .create_pending(CreateServerReservation {
+            id: ServerReservationId::new(),
+            match_id: s.match_id.parse().unwrap(),
+            kind: portal_core::types::ReservationKind::Match,
+            connect_password: "pw".into(),
+            gotv_password: None,
+            config_token_hash: hash_token("c"),
+            event_token_hash: hash_token(EVENT_TOKEN),
+            config_token_expires_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let config = config_now(&state, &s, &pending).await;
+    assert!(team_steams(&config, "team2").contains(&s.sub_steam));
+    assert!(!team_steams(&config, "team1").contains(&s.sub_steam));
+
+    // The roster check labels them.
+    let body: Value = app
+        .get_auth(&format!("/v1/matches/{}/server/roster-check", s.match_id))
+        .await
+        .json();
+    let team2 = body["data"]["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["registration_id"] == s.fx.reg_b_id.to_string())
+        .unwrap()
+        .clone();
+    let sub_row = team2["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["display_name"] == "kongu_sub")
+        .unwrap()
+        .clone();
+    assert_eq!(sub_row["source"], "substitution");
+}
+
+/// The opposing side's players and roster are off limits; so is a player
+/// over the elo cap, unless an admin overrides.
+#[tokio::test]
+async fn test_opposing_roster_and_elo_cap_block() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(
+        &app,
+        &state,
+        json!({ "eligibility": { "max_rating_per_player": 1000 } }),
+    )
+    .await;
+
+    // Listed for the other side: conflict.
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.fx.team_b.member.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Taken off B's list but still on B's roster: blocked by the rule.
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "kind": "remove", "player_out_id": s.fx.team_b.member.player_id }),
+        &s.fx.team_b.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // B member also has the default rating (1500 > 1000); check the roster
+    // message is there.
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.fx.team_b.member.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("roster"),
+        "{body}"
+    );
+
+    // Elo cap: an unrated player counts as 1500, over the 1000 cap.
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["detail"].as_str().unwrap().contains("1000"), "{body}");
+
+    // A captain cannot override; an admin can, and the override is noted.
+    let (status, _) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id, "override_rules": true }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({
+            "player_in_id": s.sub.player_id,
+            "registration_id": s.fx.reg_a_id,
+            "override_rules": true,
+            "reason": "both captains agreed"
+        }),
+        &s.fx.tokens.admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["source"], "admin");
+    assert_eq!(body["data"]["reason"], "both captains agreed");
+    assert!(
+        body["data"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("overridden"),
+        "{body}"
+    );
+
+    // The candidate search says why a player is blocked.
+    let body: Value = app
+        .get_with_token(
+            &format!(
+                "/v1/matches/{}/substitutions/candidates?registration_id={}&q=kongu",
+                s.match_id, s.fx.reg_a_id
+            ),
+            &s.fx.team_a.captain.token,
+        )
+        .await
+        .json();
+    let rows = body["data"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{body}");
+    assert!(rows.iter().all(|r| r["blocked"].is_string()), "{body}");
+}
+
+/// Under `admin_approval` a captain's add waits; approval applies it and a
+/// rejection discards it.
+#[tokio::test]
+async fn test_admin_approval_mode() {
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(
+        &app,
+        &state,
+        json!({ "game_server": { "substitution_policy": "admin_approval" } }),
+    )
+    .await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "awaiting_approval");
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+
+    let probe = state
+        .server_reservation_repo
+        .create_pending(CreateServerReservation {
+            id: ServerReservationId::new(),
+            match_id: s.match_id.parse().unwrap(),
+            kind: portal_core::types::ReservationKind::Match,
+            connect_password: "pw".into(),
+            gotv_password: None,
+            config_token_hash: hash_token("c"),
+            event_token_hash: hash_token(EVENT_TOKEN),
+            config_token_expires_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert!(!team_steams(&config_now(&state, &s, &probe).await, "team1").contains(&s.sub_steam));
+    state
+        .server_reservation_repo
+        .mark_failed(probe.id, "probe only")
+        .await
+        .unwrap();
+
+    // Captains cannot approve.
+    let response = app
+        .post_with_token(
+            &format!("/v1/matches/{}/substitutions/{id}/approve", s.match_id),
+            &s.fx.team_a.captain.token,
+        )
+        .await;
+    response.assert_status(StatusCode::FORBIDDEN);
+    // A wrong match id in the path is refused.
+    let response = app
+        .post_with_token(
+            &format!("/v1/matches/{}/substitutions/{id}/approve", Uuid::now_v7()),
+            &s.fx.tokens.admin,
+        )
+        .await;
+    response.assert_status(StatusCode::NOT_FOUND);
+
+    let response = app
+        .post_with_token(
+            &format!("/v1/matches/{}/substitutions/{id}/approve", s.match_id),
+            &s.fx.tokens.admin,
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    let body: Value = response.json();
+    assert_eq!(body["data"]["status"], "applied");
+    assert!(body["data"]["approved_by"].is_string());
+    assert!(team_steams(&config_now(&state, &s, &probe).await, "team1").contains(&s.sub_steam));
+
+    // An admin's own add does not wait.
+    let other = new_user(&app, "admin_added").await;
+    link_steam(&app, other.player_id, &steam_for(55)).await;
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": other.player_id, "registration_id": s.fx.reg_b_id }),
+        &s.fx.tokens.admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "applied");
+
+    // Reject.
+    let third = new_user(&app, "rejected_sub").await;
+    link_steam(&app, third.player_id, &steam_for(56)).await;
+    let (_, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": third.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    let rid = body["data"]["id"].as_str().unwrap().to_string();
+    let response = app
+        .post_with_token(
+            &format!("/v1/matches/{}/substitutions/{rid}/reject", s.match_id),
+            &s.fx.tokens.admin,
+        )
+        .await;
+    response.assert_status(StatusCode::NO_CONTENT);
+    assert_eq!(
+        substitution(&app, &s.match_id, &rid).await["status"],
+        "rejected"
+    );
+}
+
+/// A raw `matchzy_addplayer` through the console passthrough is recorded as
+/// an admin substitution, and a Reload keeps the player.
+#[tokio::test]
+async fn test_raw_console_add_is_recorded_and_survives_reload() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Console box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let _reservation = reserve(&state, &s, ReservationStatus::Live).await;
+
+    let command = format!("matchzy_addplayer {} team2 \"Kongu\"", s.sub_steam);
+    let response = app
+        .post_json(
+            &format!("/v1/admin/game-servers/{server_id}/command"),
+            &json!({ "command": command }),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    let body: Value = response.json();
+    assert!(
+        body["data"]["substitution_note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Recorded"),
+        "{body}"
+    );
+    assert!(agent.lines().contains(&command));
+
+    // An unknown Steam ID runs but is not recorded, and says so.
+    let response = app
+        .post_json(
+            &format!("/v1/admin/game-servers/{server_id}/command"),
+            &json!({ "command": format!("matchzy_addplayer {} team1 \"Ghost\"", steam_for(4242)) }),
+        )
+        .await;
+    let body: Value = response.json();
+    assert!(
+        body["data"]["substitution_note"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded"),
+        "{body}"
+    );
+
+    let body: Value = app
+        .get_auth(&format!("/v1/matches/{}/substitutions", s.match_id))
+        .await
+        .json();
+    let rows = body["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["source"], "console");
+    assert_eq!(rows[0]["status"], "applied");
+
+    // The roster check lists the raw commands for the Reload warning.
+    let body: Value = app
+        .get_auth(&format!("/v1/matches/{}/server/roster-check", s.match_id))
+        .await
+        .json();
+    assert_eq!(
+        body["data"]["console_roster_commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{body}"
+    );
+
+    // Reload: the new reservation's config still lists the sub on team2.
+    let response = app
+        .post_json(
+            &format!("/v1/matches/{}/server/reload", s.match_id),
+            &json!({ "reason": "test reload" }),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    let live = state
+        .server_reservation_repo
+        .find_live_by_match(s.match_id.parse().unwrap())
+        .await
+        .unwrap()
+        .expect("a new reservation");
+    let config = live.match_config.expect("config stored");
+    assert!(
+        team_steams(&config, "team2").contains(&s.sub_steam),
+        "{config}"
+    );
+
+    // And a raw removal is recorded the same way.
+    let response = app
+        .post_json(
+            &format!("/v1/admin/game-servers/{server_id}/command"),
+            &json!({ "command": format!("matchzy_removeplayer {}", s.sub_steam) }),
+        )
+        .await;
+    let body: Value = response.json();
+    let note = body["data"]["substitution_note"]
+        .as_str()
+        .unwrap_or_default();
+    // The reload may have moved the match to another server state; either
+    // the removal was recorded or there was no loaded match to record it on.
+    assert!(
+        note.starts_with("Recorded") || note.contains("No portal match"),
+        "{body}"
+    );
+    agent.close().await;
+}
+
+/// An agent that keeps refusing moves the substitution to `failed` after a
+/// bounded number of attempts instead of retrying for ever.
+#[tokio::test]
+async fn test_stuck_applying_fails_after_bounded_attempts() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Broken box").await;
+    let script: Script = Arc::new(|line: &str| {
+        if line == "roster_edit" {
+            (false, "rcon: connection refused".to_string())
+        } else {
+            (true, String::new())
+        }
+    });
+    let agent = connect_agent(&mut app, &server_id, script).await;
+    let _reservation = reserve(&state, &s, ReservationStatus::Live).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "applying");
+    assert_eq!(body["data"]["attempts"], 1);
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+
+    for _ in 1..substitution_flow::MAX_APPLY_ATTEMPTS {
+        substitution_flow::sweep_applying(&state).await;
+    }
+    let row = substitution(&app, &s.match_id, &id).await;
+    assert_eq!(row["status"], "failed", "{row}");
+    assert_eq!(row["attempts"], substitution_flow::MAX_APPLY_ATTEMPTS);
+    assert!(
+        row["failure_reason"]
+            .as_str()
+            .unwrap()
+            .contains("connection refused"),
+        "{row}"
+    );
+    // Failed rows leave the effective lists.
+    let reservation = state
+        .server_reservation_repo
+        .find_live_by_match(s.match_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !team_steams(&config_now(&state, &s, &reservation).await, "team1").contains(&s.sub_steam)
+    );
+    // Further sweeps send nothing more for it.
+    let before = agent.commands("roster_edit").len();
+    substitution_flow::sweep_applying(&state).await;
+    assert_eq!(agent.commands("roster_edit").len(), before);
+    agent.close().await;
+}
+
+/// Short-handed lowers the ready count to the team size minus one, not to
+/// the roster size (a 5-man roster in a 3v3 used to send 4).
+#[tokio::test]
+async fn test_short_handed_ready_count_uses_team_size() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(
+        &app,
+        &state,
+        json!({ "game_server": { "players_per_team": 3 } }),
+    )
+    .await;
+    // Grow team A's roster to five.
+    for i in 0..3 {
+        let extra = new_user(&app, &format!("a_extra_{i}")).await;
+        link_steam(&app, extra.player_id, &steam_for(10 + i)).await;
+        LeagueTeamMemberBuilder::new()
+            .team_season_id(s.fx.team_a.team_season_id)
+            .player_id(extra.player_id)
+            .player()
+            .build_persisted(app.pool())
+            .await;
+    }
+    let server_id = create_server(&app, "Short box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let _reservation = reserve(&state, &s, ReservationStatus::Ready).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "kind": "short", "player_out_id": s.fx.team_a.member.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "applied");
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    assert_eq!(edits[0]["args"]["remove"], json!([steam_for(2)]));
+    wait_for(10, || async {
+        agent
+            .lines()
+            .contains(&"css_readyrequired 2".to_string())
+            .then_some(())
+    })
+    .await;
+    agent.close().await;
+}
+
+/// While a map is live a swap adds the incoming player at once but only
+/// removes the outgoing one at the next round end.
+#[tokio::test]
+async fn test_live_swap_removes_at_round_end() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Swap box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({
+            "kind": "swap",
+            "player_out_id": s.fx.team_a.member.player_id,
+            "player_in_id": s.sub.player_id
+        }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "applying");
+    assert_eq!(body["data"]["player_in_on_server"], true);
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    assert_eq!(edits[0]["args"]["remove"], json!([]));
+
+    // The sweep does not kick mid-round either.
+    substitution_flow::sweep_applying(&state).await;
+    assert_eq!(agent.commands("roster_edit").len(), 1);
+
+    substitution_flow::retry_applying_substitutions(&state, &reservation, ApplyTrigger::RoundEnd)
+        .await;
+    let edits = agent.wait_for_commands("roster_edit", 2).await;
+    assert_eq!(edits[1]["args"]["remove"], json!([steam_for(2)]));
+    assert_eq!(edits[1]["args"]["add"], json!([]));
+    assert_eq!(
+        substitution(&app, &s.match_id, &id).await["status"],
+        "applied"
+    );
+    agent.close().await;
+}

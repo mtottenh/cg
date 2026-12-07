@@ -24,6 +24,31 @@ pub type Script = Arc<dyn Fn(&str) -> (bool, String) + Send + Sync>;
 /// the agent 0.3.0 update commands, whose answers depend on `args`.
 pub type FrameScript = Arc<dyn Fn(&Value) -> (bool, String) + Send + Sync>;
 
+/// What MatchZy answers a successful `roster_edit` (one line per command,
+/// removals first, as the agent runs them): its own wording from
+/// `Teams.cs`.
+pub fn matchzy_roster_reply(frame: &Value) -> String {
+    let mut lines = Vec::new();
+    for steam in frame["args"]["remove"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "Successfully removed player {}",
+            steam.as_str().unwrap_or_default()
+        ));
+    }
+    for entry in frame["args"]["add"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "Player {} added to {} successfully!",
+            entry["name"].as_str().unwrap_or("player"),
+            entry["team"].as_str().unwrap_or("team1")
+        ));
+    }
+    lines.join("\n")
+}
+
+/// A script answering this for `roster_edit` gets MatchZy's success
+/// wording for every line of the edit (see [`matchzy_roster_reply`]).
+pub const MATCHZY_OK: &str = "__matchzy_ok__";
+
 /// A script answering this closes the socket instead of replying: the
 /// command went out and no answer will ever come back.
 pub const DROP_CONNECTION: &str = "__drop_connection__";
@@ -139,7 +164,12 @@ impl FakeAgent {
             } else {
                 cmd
             };
-            script(line)
+            let (ok, output) = script(line);
+            if output == MATCHZY_OK {
+                (ok, matchzy_roster_reply(frame))
+            } else {
+                (ok, output)
+            }
         });
         Self::connect_with(addr, server_id, by_frame).await
     }

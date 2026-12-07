@@ -8,7 +8,8 @@
 //! [`TwoTeamMatchFixture`] moved onto the CS2 game with linked Steam IDs.
 
 use crate::common::TestApp;
-use crate::common::agent::{FakeAgent, Script, wait_for};
+use crate::common::agent::{FakeAgent, MATCHZY_OK, Script, matchzy_roster_reply, wait_for};
+use crate::game_server_flow::post_event;
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use portal_api::state::AppState;
@@ -118,6 +119,18 @@ async fn setup(app: &TestApp, state: &AppState, extra: Value) -> Setup {
     }
 }
 
+/// Each test's server gets a region of its own, and `reserve` allocates in
+/// it: tests run in parallel against one database, and an unscoped
+/// allocation could take another test's idle server.
+fn region_of(server_name: &str) -> String {
+    let slug: String = server_name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    format!("t-{slug}")
+}
+
 async fn create_server(app: &TestApp, name: &str) -> String {
     let game_id = get_game_id(app.pool(), "cs2").await.to_string();
     let response = app
@@ -125,7 +138,7 @@ async fn create_server(app: &TestApp, name: &str) -> String {
             "/v1/admin/game-servers",
             &json!({
                 "name": name, "game_id": game_id, "ip_address": "203.0.113.30",
-                "port": 27015, "region": "eu-west"
+                "port": 27015, "region": region_of(name)
             }),
         )
         .await;
@@ -134,26 +147,50 @@ async fn create_server(app: &TestApp, name: &str) -> String {
     body["data"]["id"].as_str().unwrap().to_string()
 }
 
+/// Every console line runs; roster edits get MatchZy's success wording.
 fn ok_script() -> Script {
-    Arc::new(|line: &str| (true, format!("ran: {line}")))
+    Arc::new(|line: &str| {
+        if line == "roster_edit" {
+            (true, MATCHZY_OK.to_string())
+        } else {
+            (true, format!("ran: {line}"))
+        }
+    })
 }
 
 async fn connect_agent(app: &mut TestApp, server_id: &str, script: Script) -> FakeAgent {
     let addr = app.start_server().await;
     let agent = FakeAgent::connect(addr, server_id, script).await;
     agent.heartbeat("none", None).await;
+    wait_until_allocatable(app, server_id).await;
+    agent
+}
+
+/// Wait until the agent is connected and its heartbeat stored: `allocate`
+/// needs a fresh heartbeat with no game running, and the heartbeat frame is
+/// handled after the connection is registered.
+async fn wait_until_allocatable(app: &TestApp, server_id: &str) {
     let uri = format!("/v1/admin/game-servers/{server_id}");
     wait_for(10, || async {
         let body: Value = app.get_auth(&uri).await.json();
-        (body["data"]["agent_connected"] == true).then_some(())
+        let data = &body["data"];
+        (data["agent_connected"] == true
+            && data["status"] == "available"
+            && data["last_gamestate"] == "none"
+            && data["last_heartbeat_at"].is_string())
+        .then_some(())
     })
     .await;
-    agent
 }
 
 /// A reservation on the agent's server holding the config the portal would
 /// build now, moved to `status`.
-async fn reserve(state: &AppState, s: &Setup, status: ReservationStatus) -> ServerReservation {
+async fn reserve(
+    state: &AppState,
+    s: &Setup,
+    server_name: &str,
+    status: ReservationStatus,
+) -> ServerReservation {
     let match_id: TournamentMatchId = s.match_id.parse().unwrap();
     let game_id = get_game_id(&state.db_pool, "cs2").await;
     let reservation = state
@@ -176,7 +213,7 @@ async fn reserve(state: &AppState, s: &Setup, status: ReservationStatus) -> Serv
             reservation.id,
             game_id.into(),
             s.fx.tournament_id.into(),
-            None,
+            Some(&region_of(server_name)),
             Utc::now() - Duration::seconds(90),
             Utc::now(),
             None,
@@ -262,7 +299,7 @@ async fn test_captain_adds_non_roster_sub_mid_match() {
     // The sub is rostered on a third team in the league: still allowed.
     let server_id = create_server(&app, "Sub box").await;
     let agent = connect_agent(&mut app, &server_id, ok_script()).await;
-    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let reservation = reserve(&state, &s, "Sub box", ReservationStatus::Live).await;
     assert!(
         !team_steams(reservation.match_config.as_ref().unwrap(), "team1").contains(&s.sub_steam)
     );
@@ -492,11 +529,14 @@ async fn test_opposing_roster_and_elo_cap_block() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["data"]["source"], "admin");
     assert_eq!(body["data"]["reason"], "both captains agreed");
+    // Every participant reads the warnings: the public wording, no rating.
+    let warning = body["data"]["warnings"][0].as_str().unwrap();
     assert!(
-        body["data"]["warnings"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("overridden"),
+        warning.starts_with("overridden by an organiser") && warning.contains("rating cap"),
+        "{body}"
+    );
+    assert!(
+        !body["data"]["warnings"].to_string().contains("1500"),
         "{body}"
     );
 
@@ -635,7 +675,7 @@ async fn test_raw_console_add_is_recorded_and_survives_reload() {
     let s = setup(&app, &state, json!({})).await;
     let server_id = create_server(&app, "Console box").await;
     let agent = connect_agent(&mut app, &server_id, ok_script()).await;
-    let _reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let _reservation = reserve(&state, &s, "Console box", ReservationStatus::Live).await;
 
     let command = format!("matchzy_addplayer {} team2 \"Kongu\"", s.sub_steam);
     let response = app
@@ -749,7 +789,7 @@ async fn test_stuck_applying_fails_after_bounded_attempts() {
         }
     });
     let agent = connect_agent(&mut app, &server_id, script).await;
-    let _reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let _reservation = reserve(&state, &s, "Broken box", ReservationStatus::Live).await;
 
     let (status, body) = add_sub(
         &app,
@@ -817,7 +857,7 @@ async fn test_short_handed_ready_count_uses_team_size() {
     }
     let server_id = create_server(&app, "Short box").await;
     let agent = connect_agent(&mut app, &server_id, ok_script()).await;
-    let _reservation = reserve(&state, &s, ReservationStatus::Ready).await;
+    let _reservation = reserve(&state, &s, "Short box", ReservationStatus::Ready).await;
 
     let (status, body) = add_sub(
         &app,
@@ -848,7 +888,7 @@ async fn test_live_swap_removes_at_round_end() {
     let s = setup(&app, &state, json!({})).await;
     let server_id = create_server(&app, "Swap box").await;
     let agent = connect_agent(&mut app, &server_id, ok_script()).await;
-    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let reservation = reserve(&state, &s, "Swap box", ReservationStatus::Live).await;
 
     let (status, body) = add_sub(
         &app,
@@ -899,7 +939,7 @@ async fn test_team2_side_add_mid_match() {
     let s = setup(&app, &state, json!({})).await;
     let server_id = create_server(&app, "Team2 box").await;
     let agent = connect_agent(&mut app, &server_id, ok_script()).await;
-    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let reservation = reserve(&state, &s, "Team2 box", ReservationStatus::Live).await;
 
     let (status, body) = add_sub(
         &app,
@@ -1000,6 +1040,8 @@ async fn test_swap_removal_failure_keeps_the_add() {
             .is_some_and(|r| !r.is_empty());
         if frame["cmd"] == "roster_edit" && removes {
             (false, "rcon: connection refused".to_string())
+        } else if frame["cmd"] == "roster_edit" {
+            (true, matchzy_roster_reply(frame))
         } else {
             (true, String::new())
         }
@@ -1007,13 +1049,8 @@ async fn test_swap_removal_failure_keeps_the_add() {
     let addr = app.start_server().await;
     let agent = FakeAgent::connect_with(addr, &server_id, script).await;
     agent.heartbeat("none", None).await;
-    let uri = format!("/v1/admin/game-servers/{server_id}");
-    wait_for(10, || async {
-        let body: Value = app.get_auth(&uri).await.json();
-        (body["data"]["agent_connected"] == true).then_some(())
-    })
-    .await;
-    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    wait_until_allocatable(&app, &server_id).await;
+    let reservation = reserve(&state, &s, "Stuck swap box", ReservationStatus::Live).await;
 
     let (status, body) = add_sub(
         &app,
@@ -1086,8 +1123,22 @@ async fn test_backup_restore_reapplies_substitutions() {
     let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
     let s = setup(&app, &state, json!({})).await;
     let server_id = create_server(&app, "Restore box").await;
-    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
-    let reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    // While `silent`, roster edits run but RCON brings no reply back.
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quiet = Arc::clone(&silent);
+    let script: Script = Arc::new(move |line: &str| {
+        if line == "roster_edit" {
+            if quiet.load(std::sync::atomic::Ordering::SeqCst) {
+                (true, String::new())
+            } else {
+                (true, MATCHZY_OK.to_string())
+            }
+        } else {
+            (true, format!("ran: {line}"))
+        }
+    });
+    let agent = connect_agent(&mut app, &server_id, script).await;
+    let reservation = reserve(&state, &s, "Restore box", ReservationStatus::Live).await;
 
     // An add on team 1 and a short on team 2.
     let (status, body) = add_sub(
@@ -1134,26 +1185,70 @@ async fn test_backup_restore_reapplies_substitutions() {
         .await;
     response.assert_status(StatusCode::OK);
     let body: Value = response.json();
+    let note = body["data"]["substitutes_note"].as_str().unwrap();
     assert!(
-        body["data"]["substitutes_note"]
-            .as_str()
-            .unwrap()
-            .starts_with("Re-applied"),
+        note.contains("once MatchZy reports the restore loaded"),
         "{body}"
     );
-    let edits = agent.wait_for_commands("roster_edit", 1).await;
-    assert_eq!(edits[0]["args"]["add"][0]["steamid64"], s.sub_steam);
-    assert_eq!(edits[0]["args"]["add"][0]["team"], "team1");
-    assert_eq!(edits[0]["args"]["remove"], json!([steam_for(4)]));
-    // It came after the backup load.
-    let cmds: Vec<String> = agent
-        .frames()
-        .iter()
-        .filter_map(|f| f["cmd"].as_str().map(str::to_string))
-        .collect();
-    let load = cmds.iter().position(|c| c == "load_backup").unwrap();
-    let edit = cmds.iter().position(|c| c == "roster_edit").unwrap();
-    assert!(load < edit, "{cmds:?}");
+    // MatchZy loads the backup (and its rosters) after the RCON reply, so
+    // nothing is re-applied yet.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(agent.commands("roster_edit").is_empty());
+
+    // The first re-apply is not confirmed (no reply): kept for later.
+    silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    let token = EVENT_TOKEN;
+    let status = post_event(
+        &app,
+        token,
+        &json!({"event": "backup_loaded", "matchid": mid, "map_number": 0,
+                "round_number": 3, "filename": "a.json"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    agent.wait_for_commands("roster_edit", 1).await;
+    let pending: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT substitutions_reapply_since FROM server_reservations WHERE id = $1",
+    )
+    .bind(reservation.id.as_uuid())
+    .fetch_one(&state.db_pool)
+    .await
+    .unwrap();
+    assert!(pending.is_some(), "an unconfirmed re-apply stays scheduled");
+
+    // The next round end retries it, and MatchZy confirms.
+    silent.store(false, std::sync::atomic::Ordering::SeqCst);
+    let status = post_event(
+        &app,
+        token,
+        &json!({"event": "round_end", "matchid": mid, "map_number": 0, "round_number": 4}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let edits = agent.wait_for_commands("roster_edit", 2).await;
+    let edit = &edits[1];
+    assert_eq!(edit["args"]["add"][0]["steamid64"], s.sub_steam);
+    assert_eq!(edit["args"]["add"][0]["team"], "team1");
+    assert_eq!(edit["args"]["remove"], json!([steam_for(4)]));
+    let pending: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT substitutions_reapply_since FROM server_reservations WHERE id = $1",
+    )
+    .bind(reservation.id.as_uuid())
+    .fetch_one(&state.db_pool)
+    .await
+    .unwrap();
+    assert!(pending.is_none(), "a confirmed re-apply is done");
+
+    // Done means done: a later round end sends nothing more.
+    let status = post_event(
+        &app,
+        token,
+        &json!({"event": "round_end", "matchid": mid, "map_number": 0, "round_number": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(agent.commands("roster_edit").len(), 2);
     agent.close().await;
 }
 
@@ -1438,12 +1533,14 @@ async fn test_console_records_only_what_matchzy_applied() {
             } else {
                 (true, String::new())
             }
+        } else if line == "roster_edit" {
+            (true, MATCHZY_OK.to_string())
         } else {
             (true, format!("ran: {line}"))
         }
     });
     let agent = connect_agent(&mut app, &server_id, script).await;
-    let _reservation = reserve(&state, &s, ReservationStatus::Live).await;
+    let _reservation = reserve(&state, &s, "Picky box", ReservationStatus::Live).await;
     let run = |command: String| {
         let app = &app;
         let server_id = server_id.clone();
@@ -1500,5 +1597,73 @@ async fn test_console_records_only_what_matchzy_applied() {
         .map(|r| r["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["remove", "add"], "{rows}");
+    agent.close().await;
+}
+
+/// A roster edit MatchZy does not confirm (no reply, or "Failed to add" for
+/// a player not listed for the side) is a failed attempt, not a success.
+/// An admin then adding the player by hand in the console completes the
+/// waiting request instead of tripping over it.
+#[tokio::test]
+async fn test_unconfirmed_add_retries_and_console_completes_it() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Mute box").await;
+    let sub_steam = s.sub_steam.clone();
+    let script: Script = Arc::new(move |line: &str| {
+        if line == "roster_edit" {
+            (true, String::new())
+        } else if line.starts_with("matchzy_addplayer") && line.contains(&sub_steam) {
+            (
+                true,
+                "Player Kongu added to team1 successfully!".to_string(),
+            )
+        } else {
+            (true, format!("ran: {line}"))
+        }
+    });
+    let agent = connect_agent(&mut app, &server_id, script).await;
+    let reservation = reserve(&state, &s, "Mute box", ReservationStatus::Live).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+    agent.wait_for_commands("roster_edit", 1).await;
+    let row = substitution(&app, &s.match_id, &id).await;
+    assert_eq!(row["status"], "applying", "{row}");
+    assert!(
+        row["failure_reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not confirm"),
+        "{row}"
+    );
+
+    let response = app
+        .post_json(
+            &format!("/v1/admin/game-servers/{server_id}/command"),
+            &json!({ "command": format!("matchzy_addplayer {} team1 \"Kongu\"", s.sub_steam) }),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    let body: Value = response.json();
+    let note = body["data"]["substitution_note"].as_str().unwrap();
+    assert!(note.starts_with("Matched the waiting request"), "{note}");
+
+    let rows: Value = app
+        .get_auth(&format!("/v1/matches/{}/substitutions", s.match_id))
+        .await
+        .json();
+    let rows = rows["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "no duplicate row: {rows:?}");
+    assert_eq!(rows[0]["status"], "applied");
+    let config = config_now(&state, &s, &reservation).await;
+    assert!(team_steams(&config, "team1").contains(&s.sub_steam));
     agent.close().await;
 }

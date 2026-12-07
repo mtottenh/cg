@@ -1224,6 +1224,56 @@ impl ServerReservationRepository for PgServerReservationRepository {
         Ok(())
     }
 
+    async fn mark_substitutions_reapply(&self, id: ServerReservationId) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE server_reservations \
+             SET substitutions_reapply_since = COALESCE(substitutions_reapply_since, NOW()) \
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn take_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<DateTime<Utc>>, DomainError> {
+        // The old value comes from the FROM-clause copy of the row; the
+        // row lock taken by the UPDATE makes a concurrent take see NULL.
+        sqlx::query_scalar::<_, DateTime<Utc>>(
+            "UPDATE server_reservations r SET substitutions_reapply_since = NULL \
+             FROM (SELECT id, substitutions_reapply_since FROM server_reservations \
+                   WHERE id = $1 FOR UPDATE) old \
+             WHERE r.id = old.id AND old.substitutions_reapply_since IS NOT NULL \
+             RETURNING old.substitutions_reapply_since",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)
+    }
+
+    async fn restore_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        since: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE server_reservations \
+             SET substitutions_reapply_since = COALESCE(substitutions_reapply_since, $2) \
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(since)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
     async fn list_pending(&self, limit: i64) -> Result<Vec<ServerReservation>, DomainError> {
         let rows = sqlx::query_as::<_, ServerReservationRow>(
             "SELECT * FROM server_reservations WHERE status = 'pending' \
@@ -1489,8 +1539,11 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         let row = sqlx::query_as::<_, MatchSubstitutionRow>(
             "INSERT INTO match_substitutions \
                 (id, match_id, registration_id, reservation_id, player_out_id, player_in_id, \
-                 from_game_number, status, requested_by, kind, source, reason, warnings) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+                 from_game_number, status, requested_by, kind, source, reason, warnings, \
+                 applied_at, in_applied_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, \
+                 CASE WHEN $8::text = 'applied' THEN NOW() END, \
+                 CASE WHEN $8::text = 'applied' AND $6::uuid IS NOT NULL THEN NOW() END) \
              RETURNING *",
         )
         .bind(sub.id.as_uuid())

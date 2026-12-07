@@ -1090,9 +1090,20 @@ async fn process_event(
             crate::pug_flow::on_match_live(state, reservation.match_id).await;
             broadcast_reservation_by_id(state, reservation.id).await;
         }
+        "backup_loaded" => {
+            // MatchZy has finished a restore (rosters included): put the
+            // substitutions the backup predates back.
+            if let Some(server_id) = reservation.server_id {
+                crate::substitution_flow::reapply_if_due(state, reservation, server_id).await;
+            }
+        }
         "round_end" => {
             state.server_reservation_repo.touch(reservation.id).await?;
             broadcast_live_score(state, reservation, &event.payload, None);
+            // Fallback for a restore whose backup_loaded never arrived.
+            if let Some(server_id) = reservation.server_id {
+                crate::substitution_flow::reapply_if_due(state, reservation, server_id).await;
+            }
             // Halftime-blocked roster edits retry on the next round, and a
             // swap's removal half runs here so nobody is kicked mid-round.
             retry_applying_substitutions(
@@ -2254,7 +2265,7 @@ pub async fn restore_backup(
         .await?;
     if outcome.ok {
         let note =
-            crate::substitution_flow::reapply_after_restore(state, &reservation, server_id).await;
+            crate::substitution_flow::schedule_reapply_after_restore(state, &reservation).await;
         Ok((filename, note))
     } else {
         Err(DomainError::Conflict(

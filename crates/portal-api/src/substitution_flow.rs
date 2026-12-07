@@ -2639,6 +2639,49 @@ mod tests {
         }
     }
 
+    /// Real replies from production, through the agent (2026-12-07):
+    /// engine lines around MatchZy's own line must not change the verdict.
+    #[test]
+    fn classifies_real_production_replies() {
+        use MatchzyReply::*;
+        let kick = "Successfully removed player 76561197980210699\n\
+             kongpu kicked by Console (NETWORK_DISCONNECT_KICKED)\n\
+             Disconnect client 'kongpu' from server: NETWORK_DISCONNECT_KICKED\n\
+             Client 12 'kongpu' signon state SIGNONSTATE_FULL -> SIGNONSTATE_NONE";
+        for (out, want) in [
+            (
+                "Player kongpu added to team1 successfully!\n\
+                 sv_load_forced_client_names_file: loaded 14 client name(s) to enforce!",
+                Confirmed,
+            ),
+            (
+                "Player KinderWayneo added to team1 successfully!\n\
+                 sv_load_forced_client_names_file: loaded 15 client name(s) to enforce!",
+                Confirmed,
+            ),
+            (
+                "Failed to add player kongpu to team2. They may already be on a team or you \
+                 provided an invalid Steam ID.",
+                AddFailed,
+            ),
+            (kick, Confirmed),
+            (
+                "Player kongpu added to team2 successfully!\n\
+                 sv_load_forced_client_names_file: loaded 15 client name(s) to enforce!",
+                Confirmed,
+            ),
+        ] {
+            assert_eq!(classify_matchzy_reply(out), want, "{out}");
+        }
+        // A roster edit (remove, then add): the kick lines sit in between.
+        let edit = format!(
+            "{kick}\nPlayer kongpu added to team2 successfully!\n\
+             sv_load_forced_client_names_file: loaded 15 client name(s) to enforce!"
+        );
+        assert_eq!(classify_matchzy_reply(&edit), Confirmed);
+        assert_eq!(classify_matchzy_lines(&edit), vec![Confirmed, Confirmed]);
+    }
+
     #[test]
     fn ready_count_drops_per_short_and_never_below_one() {
         assert_eq!(ready_required(5, 0), 5);

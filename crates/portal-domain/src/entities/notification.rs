@@ -208,8 +208,10 @@ pub struct MatchNotificationContext {
     pub winner_registration_id: Option<TournamentRegistrationId>,
     /// The match status as stored (`completed`, `forfeit`, …).
     pub status: String,
-    /// The match's most recent game-server reservation. A reset match is
-    /// played on a new one, so channel keys that include it post the replay.
+    /// The match's most recent game-server reservation. The confirmed
+    /// result's channel key includes it, so it matches the key of the
+    /// `MatchFinished` the series' (latest) reservation reported, and a reset
+    /// match replayed on a new server is announced again.
     pub latest_reservation_id: Option<uuid::Uuid>,
 }
 

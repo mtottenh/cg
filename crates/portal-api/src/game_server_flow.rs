@@ -1074,6 +1074,7 @@ async fn process_event(
                 .notifier
                 .emit(NotificationEvent::MatchLive {
                     match_id: reservation.match_id,
+                    reservation_id: reservation.id.as_uuid(),
                     game_number,
                     map: game.and_then(|g| g.map_id),
                 })
@@ -1156,6 +1157,7 @@ async fn apply_map_result(
         .notifier
         .emit(NotificationEvent::MapResult {
             match_id: reservation.match_id,
+            reservation_id: reservation.id.as_uuid(),
             game_number,
             map: game.and_then(|g| g.map_id),
             participant1_score: s1,
@@ -1344,6 +1346,7 @@ async fn apply_series_end(
                 .notifier
                 .emit(NotificationEvent::MatchFinished {
                     match_id: reservation.match_id,
+                    reservation_id: reservation.id.as_uuid(),
                     winner,
                     participant1_score: s1,
                     participant2_score: s2,

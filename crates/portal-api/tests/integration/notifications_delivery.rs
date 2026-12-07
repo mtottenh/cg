@@ -13,7 +13,7 @@ use portal_api::notifications::{DeliveryConfig, Notifier};
 use portal_api::state::AppState;
 use portal_core::{TournamentId, TournamentMatchId, UserId};
 use portal_db::{PgNotificationRepository, SecretBox};
-use portal_domain::entities::notification::{DeliveryResult, DeliveryStatus};
+use portal_domain::entities::notification::{ChannelOutcome, DeliveryResult, DeliveryStatus};
 use portal_domain::repositories::NotificationRepository;
 use portal_domain::services::NotificationEvent;
 use portal_test::prelude::*;
@@ -625,6 +625,22 @@ async fn a_late_404_does_not_break_a_newly_saved_webhook() {
         .await
         .unwrap();
     assert_eq!(health(&f).await["delivery"]["webhook_broken"], false);
+    // Nor do its late 429s or failures count against the new URL.
+    for outcome in [
+        ChannelOutcome::RateLimited("old url 429"),
+        ChannelOutcome::Failed("old url 500"),
+    ] {
+        repo.record_channel_outcome(tid, old, Utc::now(), outcome)
+            .await
+            .unwrap();
+    }
+    let delivery = health(&f).await["delivery"].clone();
+    assert_eq!(delivery["consecutive_rate_limits"], 0, "{delivery}");
+    assert!(delivery.get("last_error").is_none(), "{delivery}");
+    repo.record_channel_outcome(tid, new, Utc::now(), ChannelOutcome::RateLimited("429"))
+        .await
+        .unwrap();
+    assert_eq!(health(&f).await["delivery"]["consecutive_rate_limits"], 1);
     repo.mark_webhook_broken(tid, new, "webhook_deleted", Utc::now())
         .await
         .unwrap();
@@ -701,4 +717,30 @@ async fn repeated_429s_trip_the_breaker() {
         .drain_deliveries(now + Duration::minutes(5))
         .await;
     assert_eq!(hits(&f.seen, "27/always429-token"), 5, "backed off");
+}
+
+/// Play-by-play is keyed on the reservation that reported it: a repeated
+/// or late report from the same reservation posts nothing new, even after a
+/// newer reservation exists; the same map reported from another reservation
+/// (the match replayed on a new server) is posted.
+#[tokio::test]
+async fn play_by_play_is_keyed_on_the_reporting_reservation() {
+    let f = fixture("dlv-res", "28/good-token").await;
+    let path = "28/good-token";
+    let live = |reservation_id: Uuid| NotificationEvent::MatchLive {
+        match_id: f.mid.parse::<TournamentMatchId>().unwrap(),
+        reservation_id,
+        game_number: 1,
+        map: None,
+    };
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    f.state.notifier.emit(live(first)).await;
+    f.state.notifier.emit(live(first)).await;
+    f.state.notifier.drain_deliveries(Utc::now()).await;
+    assert_eq!(hits(&f.seen, path), 1);
+    f.state.notifier.emit(live(second)).await;
+    // A late re-send from the first reservation, after the second exists.
+    f.state.notifier.emit(live(first)).await;
+    f.state.notifier.drain_deliveries(Utc::now()).await;
+    assert_eq!(hits(&f.seen, path), 2);
 }

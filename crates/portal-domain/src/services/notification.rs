@@ -104,6 +104,10 @@ pub enum NotificationEvent {
     /// A map went live on the game server. For the channel only.
     MatchLive {
         match_id: TournamentMatchId,
+        /// The server reservation that reported it. Part of the channel's
+        /// key: a reset match replayed on a new server is posted again, a
+        /// late or repeated report from the same reservation is not.
+        reservation_id: uuid::Uuid,
         game_number: i32,
         map: Option<String>,
     },
@@ -111,6 +115,8 @@ pub enum NotificationEvent {
     /// rounds. For the channel only.
     MapResult {
         match_id: TournamentMatchId,
+        /// The reporting reservation (see `MatchLive`).
+        reservation_id: uuid::Uuid,
         game_number: i32,
         map: Option<String>,
         participant1_score: i32,
@@ -120,6 +126,8 @@ pub enum NotificationEvent {
     /// For the channel only (the teams get `ResultToConfirm`).
     MatchFinished {
         match_id: TournamentMatchId,
+        /// The reporting reservation (see `MatchLive`).
+        reservation_id: uuid::Uuid,
         winner: TournamentRegistrationId,
         participant1_score: i32,
         participant2_score: i32,
@@ -540,14 +548,14 @@ pub fn validate_webhook_url(url: &str) -> Result<(), DomainError> {
 /// reset and played again on a new server is announced again.
 fn result_channel_key(
     ctx: &MatchNotificationContext,
+    play: &str,
     winner: TournamentRegistrationId,
     score1: i32,
     score2: i32,
 ) -> String {
     format!(
-        "result:{}:{}:{winner}:{}-{}",
+        "result:{}:{play}:{winner}:{}-{}",
         ctx.match_id,
-        ctx.play_key(),
         score1.max(score2),
         score1.min(score2)
     )
@@ -778,7 +786,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 ctx.participant2_score,
             ) {
                 (Some(w), Some(a), Some(b)) if status == "completed" => {
-                    Some(result_channel_key(ctx, w, a, b))
+                    Some(result_channel_key(ctx, &ctx.play_key(), w, a, b))
                 }
                 _ => None,
             };
@@ -815,7 +823,10 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
             audience: Audience::Roster,
         },
         NotificationEvent::MatchLive {
-            game_number, map, ..
+            game_number,
+            map,
+            reservation_id,
+            ..
         } => {
             let on = map_suffix(map.as_deref(), " on ", "");
             let (title, body) = if *game_number <= 1 {
@@ -835,7 +846,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 body,
                 // Per reservation: a reset match replayed on a new server
                 // goes live again.
-                dedupe_key: format!("live:{}:{}:{game_number}", ctx.match_id, ctx.play_key()),
+                dedupe_key: format!("live:{}:{reservation_id}:{game_number}", ctx.match_id),
                 channel_key: None,
                 recipients: both,
                 audience: Audience::Roster,
@@ -844,6 +855,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
         NotificationEvent::MapResult {
             game_number,
             map,
+            reservation_id,
             participant1_score,
             participant2_score,
             ..
@@ -867,7 +879,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                     a.max(b),
                     a.min(b)
                 ),
-                dedupe_key: format!("map:{}:{}:{game_number}", ctx.match_id, ctx.play_key()),
+                dedupe_key: format!("map:{}:{reservation_id}:{game_number}", ctx.match_id),
                 channel_key: None,
                 recipients: both,
                 audience: Audience::Roster,
@@ -875,6 +887,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
         }
         NotificationEvent::MatchFinished {
             winner,
+            reservation_id,
             participant1_score,
             participant2_score,
             ..
@@ -889,7 +902,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                     a.max(b),
                     a.min(b)
                 ),
-                dedupe_key: result_channel_key(ctx, *winner, a, b),
+                dedupe_key: result_channel_key(ctx, &reservation_id.to_string(), *winner, a, b),
                 channel_key: None,
                 recipients: both,
                 audience: Audience::Roster,

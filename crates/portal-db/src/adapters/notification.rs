@@ -744,7 +744,9 @@ impl NotificationRepository for PgNotificationRepository {
     ) -> Result<(), DomainError> {
         let query = match outcome {
             // A success proves the webhook works: clear a broken mark on the
-            // same URL revision, and the 429 streak.
+            // same URL revision, and the 429 streak. Failures (below) only
+            // count against the revision that failed: a late answer from a
+            // replaced URL says nothing about the new one.
             ChannelOutcome::Delivered => sqlx::query(
                 r"
                 UPDATE tournament_notification_settings
@@ -765,23 +767,25 @@ impl NotificationRepository for PgNotificationRepository {
                 UPDATE tournament_notification_settings
                 SET last_failed_at = GREATEST(last_failed_at, $2), last_error = $3,
                     consecutive_rate_limits = consecutive_rate_limits + 1
-                WHERE tournament_id = $1
+                WHERE tournament_id = $1 AND webhook_revision = $4
                 ",
             )
             .bind(tournament_id.as_uuid())
             .bind(at)
-            .bind(clip(error)),
+            .bind(clip(error))
+            .bind(revision),
             ChannelOutcome::Failed(error) => sqlx::query(
                 r"
                 UPDATE tournament_notification_settings
                 SET last_failed_at = GREATEST(last_failed_at, $2), last_error = $3,
                     consecutive_rate_limits = 0
-                WHERE tournament_id = $1
+                WHERE tournament_id = $1 AND webhook_revision = $4
                 ",
             )
             .bind(tournament_id.as_uuid())
             .bind(at)
-            .bind(clip(error)),
+            .bind(clip(error))
+            .bind(revision),
         };
         query.execute(&self.pool).await.map_err(|e| db(&e))?;
         Ok(())

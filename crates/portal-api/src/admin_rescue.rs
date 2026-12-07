@@ -591,6 +591,45 @@ pub struct RosterCheckResponse {
     /// in `teams`; one for a Steam ID without a portal account is not, and
     /// a Reload drops it.
     pub console_roster_commands: Vec<ConsoleRosterCommandEntry>,
+    /// The live server's re-apply after a backup restore, if one happened.
+    pub substitutions_reapply: Option<SubstitutionReapplyStatus>,
+}
+
+/// Putting the substitutions back after a MatchZy backup restore.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SubstitutionReapplyStatus {
+    /// When the restore was requested, while the re-apply is outstanding.
+    pub pending_since: Option<DateTime<Utc>>,
+    /// When MatchZy reported the restore loaded (`backup_loaded`).
+    pub loaded_at: Option<DateTime<Utc>>,
+    /// The latest outcome, in words.
+    pub note: Option<String>,
+    /// Set when the portal gave up: the substitutions must be re-added.
+    pub gave_up_at: Option<DateTime<Utc>>,
+}
+
+impl From<portal_domain::repositories::SubstitutionReapply> for SubstitutionReapplyStatus {
+    fn from(r: portal_domain::repositories::SubstitutionReapply) -> Self {
+        Self {
+            pending_since: r.since,
+            loaded_at: r.loaded_at,
+            note: r.note,
+            gave_up_at: r.gave_up_at,
+        }
+    }
+}
+
+async fn substitutions_reapply_of(
+    state: &AppState,
+    reservation_id: portal_core::ids::ServerReservationId,
+) -> Option<SubstitutionReapplyStatus> {
+    state
+        .server_reservation_repo
+        .substitutions_reapply(reservation_id)
+        .await
+        .ok()
+        .flatten()
+        .map(Into::into)
 }
 
 /// A raw console roster command run on the match's server.
@@ -786,6 +825,14 @@ async fn roster_check_for(
                 created_at: c.created_at.to_rfc3339(),
             })
             .collect();
+    let substitutions_reapply = match state
+        .server_reservation_repo
+        .find_live_by_match(match_.id)
+        .await?
+    {
+        Some(r) => substitutions_reapply_of(state, r.id).await,
+        None => None,
+    };
     let ok = problems.is_empty() && teams.iter().all(|t| t.problems.is_empty());
     Ok(RosterCheckResponse {
         ok,
@@ -794,6 +841,7 @@ async fn roster_check_for(
         teams,
         problems,
         console_roster_commands,
+        substitutions_reapply,
     })
 }
 
@@ -952,6 +1000,9 @@ pub struct DiagnosticsReservation {
     pub queue_position: Option<i64>,
     pub retry_count: i32,
     pub updated_at: DateTime<Utc>,
+    /// Putting the substitutions back after a backup restore, if one
+    /// happened on this reservation.
+    pub substitutions_reapply: Option<SubstitutionReapplyStatus>,
 }
 
 /// A pending schedule proposal.
@@ -1287,6 +1338,33 @@ pub async fn diagnostics(
         ));
     }
 
+    let substitutions_reapply = match &latest_reservation {
+        Some(r) => substitutions_reapply_of(state, r.id).await,
+        None => None,
+    };
+    if let Some(reapply) = &substitutions_reapply {
+        if reapply.gave_up_at.is_some() {
+            problems.push(problem(
+                "substitutions_reapply_failed",
+                "roster_check",
+                reapply.note.clone().unwrap_or_else(|| {
+                    "The substitutions were not put back after a backup restore.".into()
+                }),
+            ));
+        } else if reapply
+            .pending_since
+            .is_some_and(|since| since + Duration::minutes(2) < now)
+        {
+            problems.push(problem(
+                "substitutions_reapply_pending",
+                "roster_check",
+                reapply.note.clone().unwrap_or_else(|| {
+                    "The substitutions have not been put back after a backup restore yet.".into()
+                }),
+            ));
+        }
+    }
+
     let reservation = match latest_reservation {
         Some(r) => {
             let server_name = match r.server_id {
@@ -1316,6 +1394,7 @@ pub async fn diagnostics(
                 queue_position,
                 retry_count: r.retry_count,
                 updated_at: r.updated_at,
+                substitutions_reapply,
             })
         }
         None => None,

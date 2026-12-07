@@ -1161,20 +1161,15 @@ async fn test_backup_restore_reapplies_substitutions() {
         .await;
 
     let mid = reservation.matchzy_id;
-    let status = app
-        .post_bytes_with_headers(
-            "/v1/gameserver/backups",
-            br#"{"round": 3}"#.to_vec(),
-            &[
-                ("authorization", &format!("Bearer {EVENT_TOKEN}")),
-                ("matchzy-filename", &format!("matchzy_{mid}_0_round03.json")),
-                ("matchzy-matchid", &mid.to_string()),
-                ("matchzy-mapnumber", "0"),
-                ("matchzy-roundnumber", "3"),
-            ],
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    // The backup predates both: MatchZy's rosters as first loaded.
+    upload_backup(
+        &app,
+        mid,
+        3,
+        &[&steam_for(1), &steam_for(2)],
+        &[&steam_for(3), &steam_for(4)],
+    )
+    .await;
     agent.clear();
 
     let response = app
@@ -1190,66 +1185,198 @@ async fn test_backup_restore_reapplies_substitutions() {
         note.contains("once MatchZy reports the restore loaded"),
         "{body}"
     );
-    // MatchZy loads the backup (and its rosters) after the RCON reply, so
-    // nothing is re-applied yet.
+    assert!(
+        reapply_status(&app, &s).await["pending_since"].is_string(),
+        "the roster check shows the outstanding re-apply"
+    );
+
+    // A round end before MatchZy reports the restore loaded (the round
+    // being replaced) sends nothing: the backup's rosters are not in yet.
+    let event = |e: &str, round: i64| {
+        json!({"event": e, "matchid": mid, "map_number": 0, "round_number": round,
+               "filename": "a.json"})
+    };
+    assert_eq!(
+        post_event(&app, EVENT_TOKEN, &event("round_end", 3)).await,
+        StatusCode::OK
+    );
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(agent.commands("roster_edit").is_empty());
 
-    // The first re-apply is not confirmed (no reply): kept for later.
+    // backup_loaded: the re-apply runs, but MatchZy's reply does not come
+    // back, so it stays outstanding.
     silent.store(true, std::sync::atomic::Ordering::SeqCst);
-    let token = EVENT_TOKEN;
-    let status = post_event(
-        &app,
-        token,
-        &json!({"event": "backup_loaded", "matchid": mid, "map_number": 0,
-                "round_number": 3, "filename": "a.json"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    agent.wait_for_commands("roster_edit", 1).await;
-    let pending: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT substitutions_reapply_since FROM server_reservations WHERE id = $1",
-    )
-    .bind(reservation.id.as_uuid())
-    .fetch_one(&state.db_pool)
-    .await
-    .unwrap();
-    assert!(pending.is_some(), "an unconfirmed re-apply stays scheduled");
+    assert_eq!(
+        post_event(&app, EVENT_TOKEN, &event("backup_loaded", 3)).await,
+        StatusCode::OK
+    );
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    // Exactly the difference from the backup: the sub back on team 1, the
+    // taken-out player off again.
+    assert_eq!(edits[0]["args"]["add"][0]["steamid64"], s.sub_steam);
+    assert_eq!(edits[0]["args"]["add"][0]["team"], "team1");
+    assert_eq!(edits[0]["args"]["add"].as_array().unwrap().len(), 1);
+    assert_eq!(edits[0]["args"]["remove"], json!([steam_for(4)]));
+    let status = reapply_status(&app, &s).await;
+    assert!(status["pending_since"].is_string(), "{status}");
+    assert!(
+        status["note"]
+            .as_str()
+            .unwrap()
+            .contains("Not put back yet"),
+        "{status}"
+    );
 
     // The next round end retries it, and MatchZy confirms.
     silent.store(false, std::sync::atomic::Ordering::SeqCst);
-    let status = post_event(
-        &app,
-        token,
-        &json!({"event": "round_end", "matchid": mid, "map_number": 0, "round_number": 4}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        post_event(&app, EVENT_TOKEN, &event("round_end", 4)).await,
+        StatusCode::OK
+    );
     let edits = agent.wait_for_commands("roster_edit", 2).await;
-    let edit = &edits[1];
-    assert_eq!(edit["args"]["add"][0]["steamid64"], s.sub_steam);
-    assert_eq!(edit["args"]["add"][0]["team"], "team1");
-    assert_eq!(edit["args"]["remove"], json!([steam_for(4)]));
-    let pending: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT substitutions_reapply_since FROM server_reservations WHERE id = $1",
-    )
-    .bind(reservation.id.as_uuid())
-    .fetch_one(&state.db_pool)
-    .await
-    .unwrap();
-    assert!(pending.is_none(), "a confirmed re-apply is done");
+    assert_eq!(edits[1]["args"], edits[0]["args"]);
+    let status = reapply_status(&app, &s).await;
+    assert!(status["pending_since"].is_null(), "{status}");
+    assert!(
+        status["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Put the substitutions back"),
+        "{status}"
+    );
 
     // Done means done: a later round end sends nothing more.
-    let status = post_event(
-        &app,
-        token,
-        &json!({"event": "round_end", "matchid": mid, "map_number": 0, "round_number": 5}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        post_event(&app, EVENT_TOKEN, &event("round_end", 5)).await,
+        StatusCode::OK
+    );
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(agent.commands("roster_edit").len(), 2);
     agent.close().await;
+}
+
+/// A backup that lists a substitute for the other side (taken before an
+/// admin moved them): the re-apply removes and re-adds them on their side.
+/// One that already lists everyone as they are sends nothing.
+#[tokio::test]
+async fn test_backup_restore_moves_players_listed_for_the_wrong_side() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Moved box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, "Moved box", ReservationStatus::Live).await;
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mid = reservation.matchzy_id;
+    let restore = async || {
+        let response = app
+            .post_json(
+                &format!("/v1/matches/{}/server/restore", s.match_id),
+                &json!({}),
+            )
+            .await;
+        response.assert_status(StatusCode::OK);
+    };
+
+    // The backup has the sub on team 2.
+    upload_backup(
+        &app,
+        mid,
+        3,
+        &[&steam_for(1), &steam_for(2)],
+        &[&steam_for(3), &steam_for(4), &s.sub_steam],
+    )
+    .await;
+    agent.clear();
+    restore().await;
+    let loaded = json!({"event": "backup_loaded", "matchid": mid, "map_number": 0,
+                        "round_number": 3, "filename": "b.json"});
+    assert_eq!(post_event(&app, EVENT_TOKEN, &loaded).await, StatusCode::OK);
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    assert_eq!(edits[0]["args"]["remove"], json!([s.sub_steam]));
+    assert_eq!(edits[0]["args"]["add"][0]["steamid64"], s.sub_steam);
+    assert_eq!(edits[0]["args"]["add"][0]["team"], "team1");
+    let status = reapply_status(&app, &s).await;
+    assert!(
+        status["note"].as_str().unwrap().contains("1 moved"),
+        "{status}"
+    );
+
+    // A later backup already has everyone where they are: nothing to send.
+    upload_backup(
+        &app,
+        mid,
+        5,
+        &[&steam_for(1), &steam_for(2), &s.sub_steam],
+        &[&steam_for(3), &steam_for(4)],
+    )
+    .await;
+    restore().await;
+    let loaded = json!({"event": "backup_loaded", "matchid": mid, "map_number": 0,
+                        "round_number": 5, "filename": "c.json"});
+    assert_eq!(post_event(&app, EVENT_TOKEN, &loaded).await, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(agent.commands("roster_edit").len(), 1);
+    let status = reapply_status(&app, &s).await;
+    assert!(status["pending_since"].is_null(), "{status}");
+    assert!(
+        status["note"]
+            .as_str()
+            .unwrap()
+            .contains("nothing to put back"),
+        "{status}"
+    );
+    agent.close().await;
+}
+
+/// Upload a round backup in MatchZy's format (`BackupManagement.cs`): an
+/// object of strings, each team serialized by Newtonsoft.
+async fn upload_backup(app: &TestApp, mid: i64, round: u32, team1: &[&str], team2: &[&str]) {
+    let team = |players: &[&str]| {
+        let players: serde_json::Map<String, Value> = players
+            .iter()
+            .map(|p| ((*p).to_string(), json!("player")))
+            .collect();
+        json!({"id": "", "teamName": "T", "teamFlag": "", "teamTag": "",
+               "teamPlayers": players, "seriesScore": 0})
+        .to_string()
+    };
+    let body = json!({
+        "matchid": mid.to_string(), "round": format!("{round:02}"),
+        "team1": team(team1), "team2": team(team2),
+    });
+    let status = app
+        .post_bytes_with_headers(
+            "/v1/gameserver/backups",
+            body.to_string().into_bytes(),
+            &[
+                ("authorization", &format!("Bearer {EVENT_TOKEN}")),
+                (
+                    "matchzy-filename",
+                    &format!("matchzy_{mid}_0_round{round:02}.json"),
+                ),
+                ("matchzy-matchid", &mid.to_string()),
+                ("matchzy-mapnumber", "0"),
+                ("matchzy-roundnumber", &round.to_string()),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// The roster check's view of the re-apply after a restore.
+async fn reapply_status(app: &TestApp, s: &Setup) -> Value {
+    let body: Value = app
+        .get_auth(&format!("/v1/matches/{}/server/roster-check", s.match_id))
+        .await
+        .json();
+    body["data"]["substitutions_reapply"].clone()
 }
 
 /// Two captains adding the same player at the same moment: one wins, the
@@ -1665,5 +1792,82 @@ async fn test_unconfirmed_add_retries_and_console_completes_it() {
     assert_eq!(rows[0]["status"], "applied");
     let config = config_now(&state, &s, &reservation).await;
     assert!(team_steams(&config, "team1").contains(&s.sub_steam));
+    agent.close().await;
+}
+
+/// A console removal of a player whose short-handed request is waiting for
+/// approval completes that request (approved by the admin), so a later
+/// approval cannot apply it again and lower the ready count twice.
+#[tokio::test]
+async fn test_console_remove_completes_an_awaiting_short() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(
+        &app,
+        &state,
+        json!({ "game_server": { "substitution_policy": "admin_approval" } }),
+    )
+    .await;
+    let server_id = create_server(&app, "Approve box").await;
+    let member_steam = steam_for(2);
+    let script: Script = Arc::new(move |line: &str| {
+        if line == "roster_edit" {
+            (true, MATCHZY_OK.to_string())
+        } else if line == format!("matchzy_removeplayer {member_steam}") {
+            (true, format!("Successfully removed player {member_steam}"))
+        } else {
+            (true, format!("ran: {line}"))
+        }
+    });
+    let agent = connect_agent(&mut app, &server_id, script).await;
+    let _reservation = reserve(&state, &s, "Approve box", ReservationStatus::Ready).await;
+
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "kind": "short", "player_out_id": s.fx.team_a.member.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["status"], "awaiting_approval");
+    let id = body["data"]["id"].as_str().unwrap().to_string();
+
+    let response = app
+        .post_json(
+            &format!("/v1/admin/game-servers/{server_id}/command"),
+            &json!({ "command": format!("matchzy_removeplayer {}", steam_for(2)) }),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    let body: Value = response.json();
+    let note = body["data"]["substitution_note"].as_str().unwrap();
+    assert!(note.starts_with("Matched the waiting request"), "{note}");
+    let row = substitution(&app, &s.match_id, &id).await;
+    assert_eq!(row["status"], "applied", "{row}");
+    assert!(row["approved_by"].is_string(), "{row}");
+    wait_for(10, || async {
+        agent
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("css_readyrequired"))
+            .then_some(())
+    })
+    .await;
+
+    // Approving it now is refused, and the ready count is not lowered again.
+    let response = app
+        .post_with_token(
+            &format!("/v1/matches/{}/substitutions/{id}/approve", s.match_id),
+            &s.fx.tokens.admin,
+        )
+        .await;
+    assert!(response.status.is_client_error(), "{}", response.status);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ready: Vec<String> = agent
+        .lines()
+        .into_iter()
+        .filter(|l| l.starts_with("css_readyrequired"))
+        .collect();
+    assert_eq!(ready.len(), 1, "{ready:?}");
     agent.close().await;
 }

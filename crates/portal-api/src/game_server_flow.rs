@@ -1094,13 +1094,14 @@ async fn process_event(
             // MatchZy has finished a restore (rosters included): put the
             // substitutions the backup predates back.
             if let Some(server_id) = reservation.server_id {
-                crate::substitution_flow::reapply_if_due(state, reservation, server_id).await;
+                crate::substitution_flow::on_backup_loaded(state, reservation, server_id).await;
             }
         }
         "round_end" => {
             state.server_reservation_repo.touch(reservation.id).await?;
             broadcast_live_score(state, reservation, &event.payload, None);
-            // Fallback for a restore whose backup_loaded never arrived.
+            // Retries a re-apply MatchZy did not confirm (only after its
+            // backup_loaded), and gives up on one that never loads.
             if let Some(server_id) = reservation.server_id {
                 crate::substitution_flow::reapply_if_due(state, reservation, server_id).await;
             }
@@ -2264,8 +2265,12 @@ pub async fn restore_backup(
         )
         .await?;
     if outcome.ok {
-        let note =
-            crate::substitution_flow::schedule_reapply_after_restore(state, &reservation).await;
+        let note = crate::substitution_flow::schedule_reapply_after_restore(
+            state,
+            &reservation,
+            backup.payload.get("storage_key").and_then(|k| k.as_str()),
+        )
+        .await;
         Ok((filename, note))
     } else {
         Err(DomainError::Conflict(

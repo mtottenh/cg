@@ -23,7 +23,7 @@ use portal_domain::repositories::{
     CreateAgentCertificate, CreateGameServer, CreateMatchSubstitution, CreateServerBooking,
     CreateServerEvent, CreateServerReservation, GameServerRepository, MatchSubstitutionRepository,
     RecordHeartbeat, ServerBookingRepository, ServerEventRepository, ServerReservationRepository,
-    UpdateGameServer, substitution_status_sources,
+    SubstitutionReapply, UpdateGameServer, substitution_status_sources,
 };
 
 /// Explicit column list: `ip_address` must go through `host()` to come back
@@ -643,6 +643,27 @@ impl PgServerReservationRepository {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct ReapplyRow {
+    substitutions_reapply_since: Option<DateTime<Utc>>,
+    substitutions_reapply_backup_key: Option<String>,
+    substitutions_reapply_loaded_at: Option<DateTime<Utc>>,
+    substitutions_reapply_note: Option<String>,
+    substitutions_reapply_gave_up_at: Option<DateTime<Utc>>,
+}
+
+impl From<ReapplyRow> for SubstitutionReapply {
+    fn from(r: ReapplyRow) -> Self {
+        Self {
+            since: r.substitutions_reapply_since,
+            backup_key: r.substitutions_reapply_backup_key,
+            loaded_at: r.substitutions_reapply_loaded_at,
+            note: r.substitutions_reapply_note,
+            gave_up_at: r.substitutions_reapply_gave_up_at,
+        }
+    }
+}
+
 #[async_trait]
 impl ServerReservationRepository for PgServerReservationRepository {
     async fn create_pending(
@@ -1224,54 +1245,112 @@ impl ServerReservationRepository for PgServerReservationRepository {
         Ok(())
     }
 
-    async fn mark_substitutions_reapply(&self, id: ServerReservationId) -> Result<(), DomainError> {
+    async fn schedule_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        backup_key: Option<&str>,
+        note: &str,
+    ) -> Result<(), DomainError> {
         sqlx::query(
-            "UPDATE server_reservations \
-             SET substitutions_reapply_since = COALESCE(substitutions_reapply_since, NOW()) \
+            "UPDATE server_reservations SET substitutions_reapply_since = NOW(), \
+                 substitutions_reapply_backup_key = $2, \
+                 substitutions_reapply_loaded_at = NULL, \
+                 substitutions_reapply_claimed_at = NULL, \
+                 substitutions_reapply_note = $3, \
+                 substitutions_reapply_gave_up_at = NULL \
              WHERE id = $1",
         )
         .bind(id.as_uuid())
+        .bind(backup_key)
+        .bind(note)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
         Ok(())
     }
 
-    async fn take_substitutions_reapply(
+    async fn mark_substitutions_reapply_loaded(
         &self,
         id: ServerReservationId,
-    ) -> Result<Option<DateTime<Utc>>, DomainError> {
-        // The old value comes from the FROM-clause copy of the row; the
-        // row lock taken by the UPDATE makes a concurrent take see NULL.
-        sqlx::query_scalar::<_, DateTime<Utc>>(
-            "UPDATE server_reservations r SET substitutions_reapply_since = NULL \
-             FROM (SELECT id, substitutions_reapply_since FROM server_reservations \
-                   WHERE id = $1 FOR UPDATE) old \
-             WHERE r.id = old.id AND old.substitutions_reapply_since IS NOT NULL \
-             RETURNING old.substitutions_reapply_since",
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
+            "UPDATE server_reservations SET substitutions_reapply_loaded_at = NOW() \
+             WHERE id = $1 AND substitutions_reapply_since IS NOT NULL",
+        )
+        .bind(id.as_uuid())
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn claim_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError> {
+        let row = sqlx::query_as::<_, ReapplyRow>(
+            "UPDATE server_reservations SET substitutions_reapply_claimed_at = NOW() \
+             WHERE id = $1 AND substitutions_reapply_since IS NOT NULL \
+               AND substitutions_reapply_loaded_at IS NOT NULL \
+               AND (substitutions_reapply_claimed_at IS NULL \
+                    OR substitutions_reapply_claimed_at < NOW() - INTERVAL '2 minutes') \
+             RETURNING substitutions_reapply_since, substitutions_reapply_backup_key, \
+                 substitutions_reapply_loaded_at, substitutions_reapply_note, \
+                 substitutions_reapply_gave_up_at",
         )
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
         .await
-        .map_err(internal)
+        .map_err(internal)?;
+        Ok(row.map(Into::into))
     }
 
-    async fn restore_substitutions_reapply(
+    async fn settle_substitutions_reapply(
         &self,
         id: ServerReservationId,
-        since: DateTime<Utc>,
+        note: &str,
+        finished: bool,
+        gave_up: bool,
     ) -> Result<(), DomainError> {
         sqlx::query(
-            "UPDATE server_reservations \
-             SET substitutions_reapply_since = COALESCE(substitutions_reapply_since, $2) \
+            "UPDATE server_reservations SET substitutions_reapply_claimed_at = NULL, \
+                 substitutions_reapply_note = $2, \
+                 substitutions_reapply_since = CASE WHEN $3 THEN NULL \
+                     ELSE substitutions_reapply_since END, \
+                 substitutions_reapply_backup_key = CASE WHEN $3 THEN NULL \
+                     ELSE substitutions_reapply_backup_key END, \
+                 substitutions_reapply_loaded_at = CASE WHEN $3 THEN NULL \
+                     ELSE substitutions_reapply_loaded_at END, \
+                 substitutions_reapply_gave_up_at = CASE WHEN $4 THEN NOW() ELSE NULL END \
              WHERE id = $1",
         )
         .bind(id.as_uuid())
-        .bind(since)
+        .bind(note)
+        .bind(finished)
+        .bind(gave_up)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
         Ok(())
+    }
+
+    async fn substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError> {
+        let row = sqlx::query_as::<_, ReapplyRow>(
+            "SELECT substitutions_reapply_since, substitutions_reapply_backup_key, \
+                 substitutions_reapply_loaded_at, substitutions_reapply_note, \
+                 substitutions_reapply_gave_up_at \
+             FROM server_reservations WHERE id = $1 \
+               AND (substitutions_reapply_since IS NOT NULL \
+                    OR substitutions_reapply_note IS NOT NULL)",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(row.map(Into::into))
     }
 
     async fn list_pending(&self, limit: i64) -> Result<Vec<ServerReservation>, DomainError> {

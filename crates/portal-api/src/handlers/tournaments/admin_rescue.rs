@@ -304,7 +304,8 @@ pub async fn admin_rebuild_lineups(
 /// `pick_ban_veto_complete_no_server`, `reservation_failed`,
 /// `reservation_stuck`, `reservation_live_match_terminal`, `roster_invalid`,
 /// `saga_failed`, `disputed_flag_stale`, `server_result_dropped`,
-/// `lineups_missing`.
+/// `lineups_missing`, `substitutions_reapply_pending`,
+/// `substitutions_reapply_failed`.
 #[utoipa::path(
     get,
     path = "/v1/admin/tournaments/{tournament_id}/matches/{match_id}/diagnostics",

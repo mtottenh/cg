@@ -212,6 +212,22 @@ pub struct CreateServerReservation {
 }
 
 /// Repository for match server reservations.
+/// Re-applying a match's substitutions after a MatchZy backup restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstitutionReapply {
+    /// When the restore was requested; `None` once nothing is outstanding.
+    pub since: Option<DateTime<Utc>>,
+    /// Storage key of the restored backup (its rosters are what MatchZy
+    /// has after the restore).
+    pub backup_key: Option<String>,
+    /// When MatchZy reported the restore loaded.
+    pub loaded_at: Option<DateTime<Utc>>,
+    /// The latest outcome, for the admin views.
+    pub note: Option<String>,
+    /// When the re-apply was abandoned.
+    pub gave_up_at: Option<DateTime<Utc>>,
+}
+
 #[async_trait]
 pub trait ServerReservationRepository: Send + Sync + 'static {
     /// Create a queued (`pending`, serverless) reservation. Fails on the
@@ -394,24 +410,43 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
     /// Touch `updated_at` (event-activity marker for staleness detection).
     async fn touch(&self, id: ServerReservationId) -> Result<(), DomainError>;
 
-    /// Mark that the match's substitutions must be re-applied once a
-    /// backup restore has completed on the server (keeps an earlier mark).
-    async fn mark_substitutions_reapply(&self, id: ServerReservationId) -> Result<(), DomainError>;
-
-    /// Clear the re-apply mark, returning when it was set (`None` if it was
-    /// not set). Clearing first means only one event handler re-applies.
-    async fn take_substitutions_reapply(
+    /// Schedule re-applying the match's substitutions after a backup
+    /// restore: outstanding from now, waiting for MatchZy's `backup_loaded`.
+    async fn schedule_substitutions_reapply(
         &self,
         id: ServerReservationId,
-    ) -> Result<Option<DateTime<Utc>>, DomainError>;
-
-    /// Put back a mark taken by [`Self::take_substitutions_reapply`] after
-    /// the re-apply did not go through.
-    async fn restore_substitutions_reapply(
-        &self,
-        id: ServerReservationId,
-        since: DateTime<Utc>,
+        backup_key: Option<&str>,
+        note: &str,
     ) -> Result<(), DomainError>;
+
+    /// MatchZy reported a restore loaded; `false` when none is outstanding.
+    async fn mark_substitutions_reapply_loaded(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<bool, DomainError>;
+
+    /// Claim an outstanding, loaded re-apply for one attempt (a lease, so
+    /// two events do not both send it). `None` when there is nothing to do.
+    async fn claim_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError>;
+
+    /// Record the outcome of an attempt. `finished` (done or given up)
+    /// clears the outstanding re-apply; otherwise it stays, unclaimed.
+    async fn settle_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        note: &str,
+        finished: bool,
+        gave_up: bool,
+    ) -> Result<(), DomainError>;
+
+    /// The re-apply state, `None` when no restore ever needed one.
+    async fn substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError>;
 
     /// Reservations still waiting for a server.
     async fn list_pending(&self, limit: i64) -> Result<Vec<ServerReservation>, DomainError>;

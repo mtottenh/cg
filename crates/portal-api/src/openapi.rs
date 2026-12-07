@@ -970,6 +970,7 @@ use utoipa_swagger_ui::SwaggerUi;
             crate::admin_rescue::RosterCheckTeam,
             crate::admin_rescue::RosterCheckPlayer,
             crate::admin_rescue::ConsoleRosterCommandEntry,
+            crate::admin_rescue::SubstitutionReapplyStatus,
             crate::admin_rescue::CompletionRetryResponse,
             crate::admin_rescue::LineupRebuildResponse,
             crate::admin_rescue::MatchDiagnosticsResponse,

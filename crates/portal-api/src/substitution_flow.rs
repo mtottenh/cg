@@ -12,7 +12,7 @@
 //! the subs. Raw `matchzy_addplayer`/`matchzy_removeplayer` lines run through
 //! the admin console are recorded here too ([`record_console_roster_command`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use portal_core::errors::DomainError;
@@ -1041,6 +1041,17 @@ async fn apply_substitution(
     substitution: &MatchSubstitution,
     trigger: ApplyTrigger,
 ) -> Result<(), DomainError> {
+    // The caller's copy may be stale: an overlapping retry, a console
+    // command or a cancel may have settled the row since it was read.
+    // Working from it would send the edit again and record a bogus attempt.
+    let fresh = reload(state, substitution.id).await?;
+    let substitution = &fresh;
+    if !matches!(
+        substitution.status,
+        SubstitutionStatus::Pending | SubstitutionStatus::Applying
+    ) {
+        return Ok(());
+    }
     let Some(reservation_id) = substitution.reservation_id else {
         return settle_orphan(state, substitution).await;
     };
@@ -1076,11 +1087,14 @@ async fn apply_substitution(
             "reservation has no server".into(),
         ));
     };
-    if substitution.status != SubstitutionStatus::Applying {
-        state
+    if substitution.status != SubstitutionStatus::Applying
+        && !state
             .match_substitution_repo
             .set_status(substitution.id, SubstitutionStatus::Applying, None, None)
-            .await?;
+            .await?
+    {
+        // Settled or withdrawn meanwhile: nothing to send.
+        return Ok(());
     }
     let match_ = get_match(state, substitution.match_id).await?;
     let team = if match_.participant1_registration_id == Some(substitution.registration_id) {
@@ -1307,38 +1321,29 @@ async fn listed_for_side(
     substitution: &MatchSubstitution,
     steam64: &str,
 ) -> bool {
-    if let Some((ours, theirs)) =
-        loaded_team_steam_ids(reservation, substitution.registration_id, match_)
+    // Newest first: a substitution that reached the server after the
+    // config was loaded (an add, or an applied removal) overrides it.
+    if let Some(player_in) = substitution.player_in_id
+        && let Ok(subs) = state
+            .match_substitution_repo
+            .list_effective_by_match(match_.id)
+            .await
+        && let Some(newest) = subs
+            .iter()
+            .rev()
+            .filter(|s| s.id != substitution.id)
+            .find(|s| {
+                (s.player_in_id == Some(player_in) && s.in_applied_at.is_some())
+                    || (s.player_out_id == Some(player_in)
+                        && s.status == SubstitutionStatus::Applied)
+            })
     {
-        if theirs.contains(steam64) {
-            return false;
-        }
-        if ours.contains(steam64) {
-            return true;
-        }
+        return newest.player_in_id == Some(player_in)
+            && newest.in_applied_at.is_some()
+            && newest.registration_id == substitution.registration_id;
     }
-    let Some(player_in) = substitution.player_in_id else {
-        return false;
-    };
-    let Ok(subs) = state
-        .match_substitution_repo
-        .list_effective_by_match(match_.id)
-        .await
-    else {
-        return false;
-    };
-    // The newest other row mentioning them, on the server: an add for this
-    // side means they are listed here.
-    subs.iter()
-        .rev()
-        .filter(|s| s.id != substitution.id)
-        .find(|s| {
-            (s.player_in_id == Some(player_in) && s.in_applied_at.is_some())
-                || (s.player_out_id == Some(player_in) && s.status == SubstitutionStatus::Applied)
-        })
-        .is_some_and(|s| {
-            s.player_in_id == Some(player_in) && s.registration_id == substitution.registration_id
-        })
+    loaded_team_steam_ids(reservation, substitution.registration_id, match_)
+        .is_some_and(|(ours, theirs)| ours.contains(steam64) && !theirs.contains(steam64))
 }
 
 /// A substitution was cancelled or rejected while its add was on the way to
@@ -1746,7 +1751,7 @@ async fn approve_locked(
     reload(state, substitution_id).await
 }
 
-/// How long after a restore a pending re-apply is still attempted.
+/// How long after a restore a re-apply is still attempted.
 const REAPPLY_WINDOW_MINUTES: i64 = 30;
 
 /// A backup restore was issued: schedule putting the substitutions back.
@@ -1754,17 +1759,24 @@ const REAPPLY_WINDOW_MINUTES: i64 = 30;
 /// MatchZy's `matchzy_loadbackup_url` (`BackupManagement.cs`,
 /// `LoadBackupFromURL` → `RestoreRoundBackup`, shobhit-pathak/MatchZy @
 /// 42b71b0) replaces `matchzyTeam1`/`matchzyTeam2` with the backup's
-/// rosters, and then either changes map (the restore runs again, rosters
-/// included, once the new map has loaded), queues the restore until the
-/// match goes live (warmup), or loads the round on a timer. Only then does
-/// it send `backup_loaded`. A roster edit sent when the RCON reply comes
-/// back can therefore be overwritten, so the re-apply waits for
-/// `backup_loaded` (or, if that never arrives, the next round end).
+/// rosters (the `team1`/`team2` entries, `GetTeamConfig`), and then either
+/// changes map (the restore runs again, rosters included, once the new map
+/// has loaded), queues the restore until the match goes live (warmup), or
+/// loads the round on a timer. Every one of those paths ends in the same
+/// timer, which sends `backup_loaded` (`SendBackupRestoredEvents`,
+/// `LiveEvents.cs`) after the rosters are final. So the re-apply waits for
+/// that event and nothing else: a roster edit sent earlier (when the RCON
+/// reply comes back, or at a round end of the round being replaced) can be
+/// overwritten, and its replies say nothing about the restored rosters.
+///
+/// `backup_key` is the stored backup being restored: its rosters are what
+/// MatchZy will have, so the re-apply sends exactly the difference.
 ///
 /// Returns a note for the admin, `None` when no substitution is affected.
 pub async fn schedule_reapply_after_restore(
     state: &AppState,
     reservation: &ServerReservation,
+    backup_key: Option<&str>,
 ) -> Option<String> {
     let subs = state
         .match_substitution_repo
@@ -1774,9 +1786,11 @@ pub async fn schedule_reapply_after_restore(
     if subs.is_empty() {
         return None;
     }
+    let note = "Waiting for MatchZy to report the restore loaded; the substitutions the backup \
+                predates are then put back. The roster check shows the outcome.";
     if let Err(e) = state
         .server_reservation_repo
-        .mark_substitutions_reapply(reservation.id)
+        .schedule_substitutions_reapply(reservation.id, backup_key, note)
         .await
     {
         tracing::error!(reservation_id = %reservation.id, error = %e,
@@ -1787,8 +1801,9 @@ pub async fn schedule_reapply_after_restore(
         ));
     }
     Some(
-        "The backup's roster replaces the substitutions; they are re-applied once MatchZy \
-         reports the restore loaded (or at the next round end). The lineup card shows the result."
+        "The backup's roster replaces the substitutions. They are put back once MatchZy reports \
+         the restore loaded; a player the backup lists for the wrong side is removed and re-added \
+         (which reconnects them). The roster check shows the outcome."
             .into(),
     )
 }
@@ -1796,77 +1811,279 @@ pub async fn schedule_reapply_after_restore(
 /// What a re-apply after a restore came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReapplyOutcome {
-    /// Nothing was scheduled for this reservation.
+    /// Nothing outstanding (or not loaded yet, or another attempt is in
+    /// flight).
     NotDue,
-    /// MatchZy confirmed it (or there was nothing left to change).
-    Done { added: usize, removed: usize },
-    /// Not confirmed; kept for the next event.
+    /// MatchZy confirmed every line (or nothing needed changing).
+    Done(String),
+    /// Not confirmed; kept for the next round end.
     Retrying(String),
     /// Abandoned: the restore is too old.
-    GaveUp,
+    GaveUp(String),
 }
 
-/// Re-apply the substitutions a restore wiped, if one is scheduled. Run on
-/// `backup_loaded` and at each round end.
+/// `backup_loaded` for this reservation: the restore is complete, so the
+/// re-apply can run.
+pub async fn on_backup_loaded(
+    state: &AppState,
+    reservation: &ServerReservation,
+    server_id: portal_core::ids::GameServerId,
+) -> ReapplyOutcome {
+    match state
+        .server_reservation_repo
+        .mark_substitutions_reapply_loaded(reservation.id)
+        .await
+    {
+        Ok(true) => reapply_if_due(state, reservation, server_id).await,
+        Ok(false) => ReapplyOutcome::NotDue,
+        Err(e) => {
+            tracing::warn!(reservation_id = %reservation.id, error = %e,
+                "could not record backup_loaded for the substitution re-apply");
+            ReapplyOutcome::NotDue
+        }
+    }
+}
+
+/// Retry an outstanding re-apply (round ends). Only one whose restore
+/// MatchZy has reported loaded is attempted; one that never loads is given
+/// up after [`REAPPLY_WINDOW_MINUTES`].
 pub async fn reapply_if_due(
     state: &AppState,
     reservation: &ServerReservation,
     server_id: portal_core::ids::GameServerId,
 ) -> ReapplyOutcome {
-    let since = match state
-        .server_reservation_repo
-        .take_substitutions_reapply(reservation.id)
-        .await
-    {
-        Ok(Some(since)) => since,
-        Ok(None) => return ReapplyOutcome::NotDue,
+    let repo = &state.server_reservation_repo;
+    let pending = match repo.substitutions_reapply(reservation.id).await {
+        Ok(Some(r)) if r.since.is_some() => r,
+        Ok(_) => return ReapplyOutcome::NotDue,
         Err(e) => {
             tracing::warn!(reservation_id = %reservation.id, error = %e,
-                "could not read the substitution re-apply mark");
+                "could not read the substitution re-apply state");
             return ReapplyOutcome::NotDue;
         }
     };
-    if Utc::now() - since > chrono::Duration::minutes(REAPPLY_WINDOW_MINUTES) {
-        tracing::error!(reservation_id = %reservation.id, match_id = %reservation.match_id,
-            %since, "gave up re-applying substitutions after a restore; run the roster check");
-        return ReapplyOutcome::GaveUp;
-    }
-    let outcome = match reapply_now(state, reservation, server_id).await {
-        Ok((added, removed)) => ReapplyOutcome::Done { added, removed },
-        Err(problem) => ReapplyOutcome::Retrying(problem),
-    };
-    match &outcome {
-        ReapplyOutcome::Done { added, removed } => {
-            tracing::info!(reservation_id = %reservation.id, match_id = %reservation.match_id,
-                added, removed, "re-applied the substitutions after a backup restore");
+    let expired = pending.since.is_some_and(|since| {
+        Utc::now() - since > chrono::Duration::minutes(REAPPLY_WINDOW_MINUTES)
+    });
+    if pending.loaded_at.is_none() {
+        if expired {
+            return give_up(
+                state,
+                reservation,
+                "MatchZy never reported the restore loaded".into(),
+            )
+            .await;
         }
-        ReapplyOutcome::Retrying(problem) => {
-            tracing::warn!(reservation_id = %reservation.id, match_id = %reservation.match_id,
-                %problem, "substitution re-apply after a restore not confirmed; will retry");
-            if let Err(e) = state
-                .server_reservation_repo
-                .restore_substitutions_reapply(reservation.id, since)
+        return ReapplyOutcome::NotDue;
+    }
+    let claimed = match repo.claim_substitutions_reapply(reservation.id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return ReapplyOutcome::NotDue,
+        Err(e) => {
+            tracing::warn!(reservation_id = %reservation.id, error = %e,
+                "could not claim the substitution re-apply");
+            return ReapplyOutcome::NotDue;
+        }
+    };
+    let outcome = match reapply_now(state, reservation, server_id, claimed.backup_key.as_deref())
+        .await
+    {
+        Ok(note) => {
+            tracing::info!(reservation_id = %reservation.id, match_id = %reservation.match_id,
+                %note, "re-applied the substitutions after a backup restore");
+            if let Err(e) = repo
+                .settle_substitutions_reapply(reservation.id, &note, true, false)
                 .await
             {
                 tracing::error!(reservation_id = %reservation.id, error = %e,
-                    "could not keep the substitution re-apply mark");
+                    "could not record the substitution re-apply");
             }
+            ReapplyOutcome::Done(note)
         }
-        ReapplyOutcome::NotDue | ReapplyOutcome::GaveUp => {}
-    }
+        Err(problem) if expired => give_up(state, reservation, problem).await,
+        Err(problem) => {
+            tracing::warn!(reservation_id = %reservation.id, match_id = %reservation.match_id,
+                %problem, "substitution re-apply after a restore not confirmed; retried at the next round end");
+            let note = format!("Not put back yet ({problem}); retried at the next round end.");
+            if let Err(e) = repo
+                .settle_substitutions_reapply(reservation.id, &note, false, false)
+                .await
+            {
+                tracing::error!(reservation_id = %reservation.id, error = %e,
+                    "could not record the substitution re-apply");
+            }
+            ReapplyOutcome::Retrying(note)
+        }
+    };
     broadcast_lineup_update(state, reservation.match_id);
     outcome
 }
 
-/// One roster edit re-adding every substitute who is on the server and
-/// removing every player an applied substitution took out. `Ok((added,
-/// removed))` once MatchZy has confirmed every line; `Err` with the reason
-/// otherwise.
+/// Abandon a re-apply: record it for the admin views and tell both sides.
+async fn give_up(
+    state: &AppState,
+    reservation: &ServerReservation,
+    problem: String,
+) -> ReapplyOutcome {
+    let note = format!(
+        "Gave up putting the substitutions back after the restore ({problem}). Run the roster \
+         check and re-add them, or Reload."
+    );
+    tracing::error!(reservation_id = %reservation.id, match_id = %reservation.match_id,
+        %problem, "gave up re-applying substitutions after a restore — admin attention needed");
+    if let Err(e) = state
+        .server_reservation_repo
+        .settle_substitutions_reapply(reservation.id, &note, true, true)
+        .await
+    {
+        tracing::error!(reservation_id = %reservation.id, error = %e,
+            "could not record the abandoned substitution re-apply");
+    }
+    // One notice per side that has a substitution on the server.
+    if let Ok(subs) = state
+        .match_substitution_repo
+        .list_effective_by_match(reservation.match_id)
+        .await
+    {
+        let mut told = HashSet::new();
+        for sub in subs.iter().rev() {
+            if !told.insert(sub.registration_id) {
+                continue;
+            }
+            let player = match sub.player_in_id.or(sub.player_out_id) {
+                Some(p) => player_name(state, p).await,
+                None => "a substitute".to_string(),
+            };
+            state
+                .notifier
+                .emit(NotificationEvent::SubstitutionFailed {
+                    match_id: sub.match_id,
+                    substitution_id: sub.id.as_uuid(),
+                    registration_id: sub.registration_id,
+                    player_name: player,
+                    reason: format!(
+                        "a backup restore put the old lineup back on the server, and the \
+                         substitutions could not be re-applied ({problem})"
+                    ),
+                })
+                .await;
+        }
+    }
+    broadcast_lineup_update(state, reservation.match_id);
+    ReapplyOutcome::GaveUp(note)
+}
+
+/// Steam IDs listed for `team1` and `team2` in a stored MatchZy backup.
+///
+/// The backup (`CreateMatchZyRoundDataBackup`, `BackupManagement.cs`) is a
+/// JSON object of strings; `team1`/`team2` hold the team serialized by
+/// Newtonsoft (`GetTeamConfig`), whose `teamPlayers` is the config's
+/// `steam64 → name` object (Newtonsoft ignores the `JsonPropertyName`
+/// attributes, so the field name is `teamPlayers`; `teamplayers` is also
+/// accepted).
+#[must_use]
+pub fn backup_rosters(backup: &[u8]) -> Option<(HashSet<String>, HashSet<String>)> {
+    let root: serde_json::Value = serde_json::from_slice(backup).ok()?;
+    let team = |key: &str| -> Option<HashSet<String>> {
+        let raw = root.get(key)?;
+        let team: serde_json::Value = match raw {
+            serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+            other => other.clone(),
+        };
+        let players = team
+            .as_object()?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("teamplayers"))
+            .map(|(_, v)| v)?;
+        Some(match players {
+            serde_json::Value::Object(o) => o.keys().cloned().collect(),
+            serde_json::Value::Array(a) => a
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+                .collect(),
+            serde_json::Value::Null => HashSet::new(),
+            _ => return None,
+        })
+    };
+    Some((team("team1")?, team("team2")?))
+}
+
+/// The roster edit that takes MatchZy from the backup's rosters to the
+/// match's lineups as the server had them (substitutions that reached it).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReapplyDiff {
+    /// Steam IDs to remove: listed for the wrong side (re-added below) or
+    /// taken out by an applied substitution.
+    pub remove: Vec<String>,
+    /// `(steam64, team)` to add.
+    pub add: Vec<(String, &'static str)>,
+    /// Of `remove`, the ones re-added to the other side.
+    pub moved: usize,
+}
+
+/// Compute [`ReapplyDiff`].
+///
+/// `wanted` is each side's Steam IDs; `taken_out` the Steam IDs applied
+/// substitutions removed; `backup` the restored rosters, `None` when they
+/// could not be read (then every substitute is re-added and every
+/// taken-out player removed, unverified).
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn reapply_diff(
+    wanted: (&[String], &[String]),
+    substitutes: &HashSet<String>,
+    taken_out: &[String],
+    backup: Option<&(HashSet<String>, HashSet<String>)>,
+) -> ReapplyDiff {
+    let mut diff = ReapplyDiff::default();
+    let all_wanted: HashSet<&String> = wanted.0.iter().chain(wanted.1).collect();
+    for (team, ours, other) in [
+        ("team1", wanted.0, backup.map(|b| (&b.0, &b.1))),
+        ("team2", wanted.1, backup.map(|b| (&b.1, &b.0))),
+    ] {
+        for steam in ours {
+            match other {
+                Some((listed_here, listed_there)) => {
+                    if listed_here.contains(steam) {
+                        continue;
+                    }
+                    if listed_there.contains(steam) {
+                        diff.remove.push(steam.clone());
+                        diff.moved += 1;
+                    }
+                    diff.add.push((steam.clone(), team));
+                }
+                None => {
+                    if substitutes.contains(steam) {
+                        diff.add.push((steam.clone(), team));
+                    }
+                }
+            }
+        }
+    }
+    for steam in taken_out {
+        if all_wanted.contains(steam) || diff.remove.contains(steam) {
+            continue;
+        }
+        let listed = backup.is_none_or(|(t1, t2)| t1.contains(steam) || t2.contains(steam));
+        if listed {
+            diff.remove.push(steam.clone());
+        }
+    }
+    diff
+}
+
+/// One roster edit sending the [`reapply_diff`]. `Ok(note)` once MatchZy
+/// confirmed every line (removals: confirmed or "not found"; adds:
+/// confirmed); `Err` with the reason otherwise.
 async fn reapply_now(
     state: &AppState,
     reservation: &ServerReservation,
     server_id: portal_core::ids::GameServerId,
-) -> Result<(usize, usize), String> {
+    backup_key: Option<&str>,
+) -> Result<String, String> {
     let match_ = get_match(state, reservation.match_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -1875,49 +2092,100 @@ async fn reapply_now(
         .list_effective_by_match(match_.id)
         .await
         .map_err(|e| e.to_string())?;
-    let mut listed: Vec<(TournamentRegistrationId, &str, Vec<PlayerId>)> = Vec::new();
-    for (reg, team) in [
-        (match_.participant1_registration_id, "team1"),
-        (match_.participant2_registration_id, "team2"),
-    ] {
+    // The server's view: an add counts once it reached the server, a
+    // removal once it is applied.
+    let on_server: Vec<MatchSubstitution> = subs
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            if s.in_applied_at.is_none() {
+                s.player_in_id = None;
+            }
+            if s.status != SubstitutionStatus::Applied {
+                s.player_out_id = None;
+            }
+            s
+        })
+        .collect();
+    let mut wanted: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    let mut names = HashMap::new();
+    for (i, reg) in [
+        match_.participant1_registration_id,
+        match_.participant2_registration_id,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let Some(reg) = reg else { continue };
         let mut players = roster_player_ids(state, reg)
             .await
             .map_err(|e| e.to_string())?;
-        fold_substitutions(&mut players, reg, &subs);
-        listed.push((reg, team, players));
-    }
-    let mut add = Vec::new();
-    let mut remove = Vec::new();
-    let mut seen_in = HashSet::new();
-    let mut seen_out = HashSet::new();
-    for sub in &subs {
-        if let Some(player_in) = sub.player_in_id
-            && sub.in_applied_at.is_some()
-            && seen_in.insert(player_in)
-            && let Some((_, team, _)) = listed.iter().find(|(reg, _, players)| {
-                *reg == sub.registration_id && players.contains(&player_in)
-            })
-            && let Ok(Some((steam64, name))) = steam64_of(state, player_in).await
-        {
-            add.push((steam64, (*team).to_string(), name));
-        }
-        if let Some(out) = sub.player_out_id
-            && sub.status == SubstitutionStatus::Applied
-            && seen_out.insert(out)
-            && !listed.iter().any(|(_, _, players)| players.contains(&out))
-            && let Ok(Some((steam64, _))) = steam64_of(state, out).await
-        {
-            remove.push(steam64);
+        fold_substitutions(&mut players, reg, &on_server);
+        for player in players {
+            if let Ok(Some((steam64, name))) = steam64_of(state, player).await {
+                names.insert(steam64.clone(), name);
+                wanted[i].push(steam64);
+            }
         }
     }
-    if add.is_empty() && remove.is_empty() {
-        return Ok((0, 0));
+    let mut substitutes = HashSet::new();
+    let mut taken_out = Vec::new();
+    for sub in &on_server {
+        if let Some(p) = sub.player_in_id
+            && let Ok(Some((steam64, _))) = steam64_of(state, p).await
+        {
+            substitutes.insert(steam64);
+        }
+        if let Some(p) = sub.player_out_id
+            && let Ok(Some((steam64, _))) = steam64_of(state, p).await
+            && !taken_out.contains(&steam64)
+        {
+            taken_out.push(steam64);
+        }
     }
-    let (adds, removes) = (add.len(), remove.len());
+    let backup = match backup_key {
+        Some(key) => match state.demo_upload_storage.read(key).await {
+            Ok(bytes) => backup_rosters(&bytes),
+            Err(e) => {
+                tracing::warn!(reservation_id = %reservation.id, error = %e,
+                    "could not read the restored backup; re-applying unverified");
+                None
+            }
+        },
+        None => None,
+    };
+    let diff = reapply_diff(
+        (&wanted[0], &wanted[1]),
+        &substitutes,
+        &taken_out,
+        backup.as_ref(),
+    );
+    if diff.remove.is_empty() && diff.add.is_empty() {
+        return Ok(
+            "The restored backup already had the current lineups; nothing to put back.".into(),
+        );
+    }
+    let (removes, adds, moved) = (diff.remove.len(), diff.add.len(), diff.moved);
+    let add = diff
+        .add
+        .into_iter()
+        .map(|(steam, team)| {
+            let name = names
+                .get(&steam)
+                .cloned()
+                .unwrap_or_else(|| "player".into());
+            (steam, team.to_string(), name)
+        })
+        .collect();
     let result = state
         .agent_manager
-        .send_command(server_id, AgentCommand::RosterEdit { remove, add })
+        .send_command(
+            server_id,
+            AgentCommand::RosterEdit {
+                remove: diff.remove,
+                add,
+            },
+        )
         .await
         .map_err(|e| e.to_string())?;
     if !result.ok {
@@ -1927,25 +2195,37 @@ async fn reapply_now(
             .unwrap_or_else(|| "the server refused the roster edit".into()));
     }
     let output = result.output.unwrap_or_default();
+    // The agent runs the removals, then the adds; MatchZy answers each
+    // with one line (engine lines in between are ignored).
     let lines = classify_matchzy_lines(&output);
-    // Every line must be confirmed. "Failed to add" means the player is
-    // already listed (the backup was taken after they were added) and
-    // "not found" means they are already off: both are the wanted state.
-    let settled = lines.len() == adds + removes
-        && lines.iter().all(|r| {
-            matches!(
-                r,
-                MatchzyReply::Confirmed | MatchzyReply::AddFailed | MatchzyReply::NotListed
-            )
-        });
-    if settled {
-        Ok((adds, removes))
-    } else {
-        Err(format!(
+    let settled = lines.len() == removes + adds
+        && lines[..removes]
+            .iter()
+            .all(|r| matches!(r, MatchzyReply::Confirmed | MatchzyReply::NotListed))
+        && lines[removes..]
+            .iter()
+            .all(|r| *r == MatchzyReply::Confirmed);
+    if !settled {
+        return Err(format!(
             "MatchZy did not confirm every line ({})",
             first_line(&output)
-        ))
+        ));
     }
+    let verified = if backup.is_some() {
+        ""
+    } else {
+        " (the backup's rosters could not be read, so this is unverified)"
+    };
+    Ok(format!(
+        "Put the substitutions back after the restore: {} added, {} removed{}{verified}.",
+        adds - moved,
+        removes - moved,
+        if moved > 0 {
+            format!(", {moved} moved to their side (removed and re-added, which reconnects them)")
+        } else {
+            String::new()
+        }
+    ))
 }
 
 // =============================================================================
@@ -2318,11 +2598,27 @@ async fn record_console(
                 if row.player_out_id == Some(player.id)
                     && (row.player_in_id.is_none() || row.in_applied_at.is_some())
                 {
-                    // A removal waiting for a round end (or a retry): done.
-                    finished |= state
+                    // A removal waiting for a round end, a retry or
+                    // approval: done (an awaiting one counts as approved by
+                    // the admin, so a later approval cannot apply it again
+                    // and lower the ready count twice).
+                    if row.status == SubstitutionStatus::AwaitingApproval {
+                        state
+                            .match_substitution_repo
+                            .set_status(row.id, SubstitutionStatus::Pending, None, Some(admin))
+                            .await?;
+                    }
+                    let applied = state
                         .match_substitution_repo
                         .mark_applied(row.id, Utc::now())
                         .await?;
+                    if applied
+                        && row.kind == SubstitutionKind::Short
+                        && let Some(server_id) = reservation.server_id
+                    {
+                        update_ready_count(state, &match_, server_id).await;
+                    }
+                    finished |= applied;
                 } else if row.player_in_id == Some(player.id) && row.in_applied_at.is_none() {
                     state
                         .match_substitution_repo
@@ -2680,6 +2976,73 @@ mod tests {
         );
         assert_eq!(classify_matchzy_reply(&edit), Confirmed);
         assert_eq!(classify_matchzy_lines(&edit), vec![Confirmed, Confirmed]);
+    }
+
+    /// The backup format MatchZy writes: string values, the teams
+    /// serialized by Newtonsoft (`teamPlayers`).
+    #[test]
+    fn reads_backup_rosters() {
+        let team = |players: &str| {
+            format!(
+                r#"{{"id":"","teamName":"A","teamFlag":"","teamTag":"","teamPlayers":{players},"seriesScore":0}}"#
+            )
+        };
+        let backup = serde_json::json!({
+            "matchid": "7", "round": "03",
+            "team1": team(r#"{"1":"a","2":"b"}"#),
+            "team2": team(r#"{"3":"c"}"#),
+        });
+        let (t1, t2) = backup_rosters(backup.to_string().as_bytes()).unwrap();
+        assert_eq!(t1, HashSet::from(["1".to_string(), "2".to_string()]));
+        assert_eq!(t2, HashSet::from(["3".to_string()]));
+        assert!(backup_rosters(b"not json").is_none());
+        assert!(backup_rosters(br#"{"team1":"{}"}"#).is_none());
+    }
+
+    #[test]
+    fn reapply_diff_sends_exactly_the_difference() {
+        let set = |ids: &[&str]| ids.iter().map(|s| (*s).to_string()).collect::<HashSet<_>>();
+        let v = |ids: &[&str]| ids.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // Team1 wants 1, 2, sub 9; team2 wants 3 and X=2's teammate moved: 5.
+        // 4 was taken out. Backup: team1 {1, 2, 5}, team2 {3, 4}.
+        let wanted1 = v(&["1", "2", "9"]);
+        let wanted2 = v(&["3", "5"]);
+        let backup = (set(&["1", "2", "5"]), set(&["3", "4"]));
+        let diff = reapply_diff(
+            (&wanted1, &wanted2),
+            &set(&["9", "5"]),
+            &v(&["4", "5"]),
+            Some(&backup),
+        );
+        // 9 is missing: added. 5 is on the wrong side: removed, re-added.
+        // 4 was taken out and the backup lists them: removed. 1, 2, 3 are
+        // right already: untouched.
+        assert_eq!(diff.remove, v(&["5", "4"]));
+        assert_eq!(
+            diff.add,
+            vec![("9".to_string(), "team1"), ("5".to_string(), "team2")]
+        );
+        assert_eq!(diff.moved, 1);
+
+        // A backup that already has the substitutes (taken after the adds,
+        // or MatchZy has not swapped the rosters yet): nothing to send.
+        let current = (set(&["1", "2", "9"]), set(&["3", "5"]));
+        let diff = reapply_diff(
+            (&wanted1, &wanted2),
+            &set(&["9", "5"]),
+            &v(&["4"]),
+            Some(&current),
+        );
+        assert_eq!(diff, ReapplyDiff::default());
+
+        // Unreadable backup: every substitute re-added, taken-out removed.
+        let diff = reapply_diff((&wanted1, &wanted2), &set(&["9", "5"]), &v(&["4"]), None);
+        assert_eq!(
+            diff.add,
+            vec![("9".to_string(), "team1"), ("5".to_string(), "team2")]
+        );
+        assert_eq!(diff.remove, v(&["4"]));
+        assert_eq!(diff.moved, 0);
     }
 
     #[test]

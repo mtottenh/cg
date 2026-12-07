@@ -22,8 +22,9 @@ use portal_domain::repositories::{
     AdminServerCommandRepository, AgentCertRepository, CreateAdminServerCommand,
     CreateAgentCertificate, CreateGameServer, CreateMatchSubstitution, CreateServerBooking,
     CreateServerEvent, CreateServerReservation, GameServerRepository, MatchSubstitutionRepository,
-    RecordHeartbeat, ServerBookingRepository, ServerEventRepository, ServerReservationRepository,
-    UpdateGameServer,
+    RecordHeartbeat, ScheduleSubstitutionReapply, ServerBookingRepository, ServerEventRepository,
+    ServerReservationRepository, SubstitutionReapply, UpdateGameServer,
+    substitution_status_sources,
 };
 
 /// Explicit column list: `ip_address` must go through `host()` to come back
@@ -643,6 +644,29 @@ impl PgServerReservationRepository {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct ReapplyRow {
+    substitutions_reapply_generation: Option<uuid::Uuid>,
+    substitutions_reapply_since: Option<DateTime<Utc>>,
+    substitutions_reapply_backup_key: Option<String>,
+    substitutions_reapply_loaded_at: Option<DateTime<Utc>>,
+    substitutions_reapply_note: Option<String>,
+    substitutions_reapply_gave_up_at: Option<DateTime<Utc>>,
+}
+
+impl From<ReapplyRow> for SubstitutionReapply {
+    fn from(r: ReapplyRow) -> Self {
+        Self {
+            generation: r.substitutions_reapply_generation,
+            since: r.substitutions_reapply_since,
+            backup_key: r.substitutions_reapply_backup_key,
+            loaded_at: r.substitutions_reapply_loaded_at,
+            note: r.substitutions_reapply_note,
+            gave_up_at: r.substitutions_reapply_gave_up_at,
+        }
+    }
+}
+
 #[async_trait]
 impl ServerReservationRepository for PgServerReservationRepository {
     async fn create_pending(
@@ -1224,6 +1248,149 @@ impl ServerReservationRepository for PgServerReservationRepository {
         Ok(())
     }
 
+    async fn schedule_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        schedule: ScheduleSubstitutionReapply<'_>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE server_reservations SET substitutions_reapply_generation = $2, \
+                 substitutions_reapply_since = NOW(), \
+                 substitutions_reapply_backup_key = $3, \
+                 substitutions_reapply_map_number = $4, \
+                 substitutions_reapply_round_number = $5, \
+                 substitutions_reapply_loaded_at = NULL, \
+                 substitutions_reapply_claimed_at = NULL, \
+                 substitutions_reapply_note = $6, \
+                 substitutions_reapply_gave_up_at = NULL \
+             WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(schedule.generation)
+        .bind(schedule.backup_key)
+        .bind(schedule.map_number)
+        .bind(schedule.round_number)
+        .bind(schedule.note)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn mark_substitutions_reapply_loaded(
+        &self,
+        id: ServerReservationId,
+        map_number: Option<i32>,
+        round_number: Option<i32>,
+    ) -> Result<Option<uuid::Uuid>, DomainError> {
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "UPDATE server_reservations SET substitutions_reapply_loaded_at = NOW() \
+             WHERE id = $1 AND substitutions_reapply_since IS NOT NULL \
+               AND (substitutions_reapply_map_number IS NULL \
+                    OR substitutions_reapply_map_number IS NOT DISTINCT FROM $2) \
+               AND (substitutions_reapply_round_number IS NULL \
+                    OR substitutions_reapply_round_number IS NOT DISTINCT FROM $3) \
+             RETURNING substitutions_reapply_generation",
+        )
+        .bind(id.as_uuid())
+        .bind(map_number)
+        .bind(round_number)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)
+    }
+
+    async fn claim_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError> {
+        let row = sqlx::query_as::<_, ReapplyRow>(
+            "UPDATE server_reservations SET substitutions_reapply_claimed_at = NOW() \
+             WHERE id = $1 AND substitutions_reapply_since IS NOT NULL \
+               AND substitutions_reapply_loaded_at IS NOT NULL \
+               AND (substitutions_reapply_claimed_at IS NULL \
+                    OR substitutions_reapply_claimed_at < NOW() - INTERVAL '2 minutes') \
+             RETURNING substitutions_reapply_generation, substitutions_reapply_since, substitutions_reapply_backup_key, \
+                 substitutions_reapply_loaded_at, substitutions_reapply_note, \
+                 substitutions_reapply_gave_up_at",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn settle_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        generation: uuid::Uuid,
+        note: &str,
+        finished: bool,
+        gave_up: bool,
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
+            "UPDATE server_reservations SET substitutions_reapply_claimed_at = NULL, \
+                 substitutions_reapply_note = $3, \
+                 substitutions_reapply_since = CASE WHEN $4 THEN NULL \
+                     ELSE substitutions_reapply_since END, \
+                 substitutions_reapply_backup_key = CASE WHEN $4 THEN NULL \
+                     ELSE substitutions_reapply_backup_key END, \
+                 substitutions_reapply_loaded_at = CASE WHEN $4 THEN NULL \
+                     ELSE substitutions_reapply_loaded_at END, \
+                 substitutions_reapply_gave_up_at = CASE WHEN $5 THEN NOW() ELSE NULL END \
+             WHERE id = $1 AND substitutions_reapply_generation = $2",
+        )
+        .bind(id.as_uuid())
+        .bind(generation)
+        .bind(note)
+        .bind(finished)
+        .bind(gave_up)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError> {
+        let row = sqlx::query_as::<_, ReapplyRow>(
+            "SELECT substitutions_reapply_generation, substitutions_reapply_since, substitutions_reapply_backup_key, \
+                 substitutions_reapply_loaded_at, substitutions_reapply_note, \
+                 substitutions_reapply_gave_up_at \
+             FROM server_reservations WHERE id = $1 \
+               AND (substitutions_reapply_since IS NOT NULL \
+                    OR substitutions_reapply_note IS NOT NULL)",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn list_overdue_substitutions_reapply(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<ServerReservationId>, DomainError> {
+        let ids = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM server_reservations \
+             WHERE substitutions_reapply_since IS NOT NULL \
+               AND substitutions_reapply_since < $1 \
+             LIMIT 100",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(ids
+            .into_iter()
+            .map(ServerReservationId::from_uuid)
+            .collect())
+    }
+
     async fn list_pending(&self, limit: i64) -> Result<Vec<ServerReservation>, DomainError> {
         let rows = sqlx::query_as::<_, ServerReservationRow>(
             "SELECT * FROM server_reservations WHERE status = 'pending' \
@@ -1449,13 +1616,19 @@ impl From<MatchSubstitutionRow> for MatchSubstitution {
             match_id: TournamentMatchId::from(row.match_id),
             registration_id: TournamentRegistrationId::from(row.registration_id),
             reservation_id: row.reservation_id.map(ServerReservationId::from),
-            player_out_id: PlayerId::from(row.player_out_id),
+            kind: row.kind.parse().unwrap_or_default(),
+            source: row.source.parse().unwrap_or_default(),
+            player_out_id: row.player_out_id.map(PlayerId::from),
             player_in_id: row.player_in_id.map(PlayerId::from),
             from_game_number: row.from_game_number,
             status: row.status.parse().unwrap_or_default(),
             requested_by: UserId::from(row.requested_by),
             approved_by: row.approved_by.map(UserId::from),
             failure_reason: row.failure_reason,
+            reason: row.reason,
+            warnings: serde_json::from_value(row.warnings).unwrap_or_default(),
+            attempts: row.attempts,
+            in_applied_at: row.in_applied_at,
             applied_at: row.applied_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -1483,19 +1656,26 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         let row = sqlx::query_as::<_, MatchSubstitutionRow>(
             "INSERT INTO match_substitutions \
                 (id, match_id, registration_id, reservation_id, player_out_id, player_in_id, \
-                 from_game_number, status, requested_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 from_game_number, status, requested_by, kind, source, reason, warnings, \
+                 applied_at, in_applied_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, \
+                 CASE WHEN $8::text = 'applied' THEN NOW() END, \
+                 CASE WHEN $8::text = 'applied' AND $6::uuid IS NOT NULL THEN NOW() END) \
              RETURNING *",
         )
         .bind(sub.id.as_uuid())
         .bind(sub.match_id.as_uuid())
         .bind(sub.registration_id.as_uuid())
         .bind(sub.reservation_id.map(|r| r.as_uuid()))
-        .bind(sub.player_out_id.as_uuid())
+        .bind(sub.player_out_id.map(|p| p.as_uuid()))
         .bind(sub.player_in_id.map(|p| p.as_uuid()))
         .bind(sub.from_game_number)
         .bind(sub.status.to_string())
         .bind(sub.requested_by.as_uuid())
+        .bind(sub.kind.to_string())
+        .bind(sub.source.to_string())
+        .bind(sub.reason)
+        .bind(serde_json::json!(sub.warnings))
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -1551,6 +1731,71 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         Ok(rows.into_iter().map(MatchSubstitution::from).collect())
     }
 
+    async fn list_effective_by_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<MatchSubstitution>, DomainError> {
+        let rows = sqlx::query_as::<_, MatchSubstitutionRow>(
+            "SELECT * FROM match_substitutions WHERE match_id = $1 \
+             AND status IN ('applied', 'applying') ORDER BY created_at ASC, id ASC",
+        )
+        .bind(match_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(MatchSubstitution::from).collect())
+    }
+
+    async fn record_attempt(
+        &self,
+        id: MatchSubstitutionId,
+        failure_reason: &str,
+    ) -> Result<i32, DomainError> {
+        let attempts: i32 = sqlx::query_scalar(
+            "UPDATE match_substitutions SET attempts = attempts + 1, failure_reason = $2, \
+             updated_at = NOW() WHERE id = $1 RETURNING attempts",
+        )
+        .bind(id.as_uuid())
+        .bind(failure_reason)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(attempts)
+    }
+
+    async fn mark_in_applied(
+        &self,
+        id: MatchSubstitutionId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
+            "UPDATE match_substitutions SET in_applied_at = COALESCE(in_applied_at, $2), \
+             updated_at = NOW() WHERE id = $1 AND status = 'applying'",
+        )
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    async fn set_reservation(
+        &self,
+        id: MatchSubstitutionId,
+        reservation_id: Option<ServerReservationId>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE match_substitutions SET reservation_id = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(reservation_id.map(|r| r.as_uuid()))
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
     async fn list_applying(&self, limit: i64) -> Result<Vec<MatchSubstitution>, DomainError> {
         let rows = sqlx::query_as::<_, MatchSubstitutionRow>(
             "SELECT * FROM match_substitutions WHERE status = 'applying' \
@@ -1584,39 +1829,51 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         status: SubstitutionStatus,
         failure_reason: Option<&str>,
         approved_by: Option<UserId>,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
+    ) -> Result<bool, DomainError> {
+        let sources: Vec<&str> = substitution_status_sources(status).to_vec();
+        // Withdrawing is only for rows whose player is not on the server.
+        let withdrawing = matches!(
+            status,
+            SubstitutionStatus::Cancelled | SubstitutionStatus::Rejected
+        );
+        let done = sqlx::query(
             "UPDATE match_substitutions SET status = $2, \
                 failure_reason = COALESCE($3, failure_reason), \
                 approved_by = COALESCE($4, approved_by), \
                 updated_at = NOW() \
-             WHERE id = $1",
+             WHERE id = $1 AND status = ANY($5) \
+               AND (NOT $6 OR in_applied_at IS NULL)",
         )
         .bind(id.as_uuid())
         .bind(status.to_string())
         .bind(failure_reason)
         .bind(approved_by.map(|u| u.as_uuid()))
+        .bind(&sources)
+        .bind(withdrawing)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     async fn mark_applied(
         &self,
         id: MatchSubstitutionId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
             "UPDATE match_substitutions SET status = 'applied', applied_at = $2, \
-             updated_at = NOW() WHERE id = $1",
+             in_applied_at = CASE WHEN player_in_id IS NULL THEN NULL \
+                                  ELSE COALESCE(in_applied_at, $2) END, \
+             failure_reason = NULL, updated_at = NOW() \
+             WHERE id = $1 AND status IN ('pending', 'applying')",
         )
         .bind(id.as_uuid())
         .bind(at)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 }
 
@@ -1707,6 +1964,25 @@ impl AdminServerCommandRepository for PgAdminServerCommandRepository {
         )
         .bind(server_id.as_uuid())
         .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn list_roster_commands_by_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<AdminServerCommand>, DomainError> {
+        let rows = sqlx::query_as::<_, AdminServerCommandRow>(
+            "SELECT c.* FROM admin_server_commands c \
+             JOIN server_reservations r ON r.id = c.reservation_id \
+             WHERE r.match_id = $1 AND c.kind = 'raw' \
+               AND (lower(c.command) LIKE 'matchzy_addplayer%' \
+                    OR lower(c.command) LIKE 'matchzy_removeplayer%') \
+             ORDER BY c.created_at ASC LIMIT 200",
+        )
+        .bind(match_id.as_uuid())
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;

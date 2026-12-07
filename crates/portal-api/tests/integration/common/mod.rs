@@ -168,6 +168,27 @@ impl TestApp {
         )
     }
 
+    /// [`TestApp::new_with_gameserver`] that also hands back the app's own
+    /// state (the one holding the [`agent::FakeAgent`] connections).
+    pub async fn new_with_gameserver_and_state() -> (Self, AppState) {
+        Self::init_tracing();
+
+        let db = TestDb::new().await;
+        let mut state = AppState::new(db.pool.clone(), "test-jwt-secret").await;
+        state.agent_insecure_dev_auth = true;
+        state.gameserver_enabled = true;
+        let app = Self::build_app(state.clone());
+
+        (
+            Self {
+                app,
+                db,
+                server_addr: None,
+            },
+            state,
+        )
+    }
+
     /// Create a test application with an injected Steam OpenID verifier
     /// double, so the Steam sign-in callback can be exercised without
     /// network access.

@@ -39,6 +39,7 @@ pub mod series_recovery;
 pub mod state;
 pub mod steam_openid;
 pub mod steam_workshop;
+pub mod substitution_flow;
 pub mod websocket;
 
 pub use app::{AppConfigError, create_app, try_create_app};

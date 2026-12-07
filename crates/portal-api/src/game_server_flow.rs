@@ -18,8 +18,7 @@ use portal_domain::entities::{
     GameServer, ServerEvent, ServerReservation, TournamentMatch, TransitionTrigger, VetoStatus,
 };
 use portal_domain::repositories::{
-    CreateServerEvent, CreateServerReservation, LeagueTeamMemberRepository,
-    MatchSubstitutionRepository as _, ServerEventRepository, ServerReservationRepository,
+    CreateServerEvent, CreateServerReservation, ServerEventRepository, ServerReservationRepository,
     TournamentMapPoolRepository, TournamentMatchGameRepository, TournamentMatchRepository,
 };
 use portal_domain::services::game_server::{
@@ -346,7 +345,7 @@ pub async fn try_allocate_and_load(
 const QUEUED_CONFIG_REBUILD_AFTER_MINUTES: i64 = 1;
 
 /// The event-webhook token a reservation's stored config was built with.
-fn reservation_event_token(reservation: &ServerReservation) -> Option<String> {
+pub(crate) fn reservation_event_token(reservation: &ServerReservation) -> Option<String> {
     reservation
         .match_config
         .as_ref()?
@@ -631,24 +630,13 @@ pub async fn build_config(
         Some(index) => (vec![maplist[index].clone()], vec![map_sides[index].clone()]),
         None => (maplist.clone(), map_sides.clone()),
     };
-    // §6.3/§12-Q3: team size comes from the admin-editable game config —
-    // roster size must not widen the server (an 8-man roster is still 5v5).
     let game_row = state
         .game_repo
         .find_by_id(tournament.game_id.as_uuid())
         .await
         .ok()
         .flatten();
-    let players_per_team = settings
-        .players_per_team
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=16).contains(n))
-        .or_else(|| {
-            game_row
-                .as_ref()
-                .and_then(|game| u32::try_from(game.team_size_default).ok())
-        })
-        .unwrap_or(5);
+    let (players_per_team, min_players_to_ready) = team_size(&settings, game_row.as_ref());
 
     // Resolve portal map ids to MatchZy tokens through the game's map
     // catalog: workshop item id when the map is workshop-hosted, else the
@@ -695,10 +683,7 @@ pub async fn build_config(
         // Full team must ready by default; short-handed PUG locks override
         // this to the smaller roster (review M6) and tournament subs lower
         // it in-server via css_readyrequired (§6.8).
-        min_players_to_ready: settings
-            .min_players_to_ready
-            .and_then(|n| u32::try_from(n).ok())
-            .map_or(players_per_team, |n| n.clamp(1, players_per_team)),
+        min_players_to_ready,
         hostname: settings
             .hostname
             .unwrap_or_else(|| "Portal | {TEAM1} vs {TEAM2}".to_string()),
@@ -724,6 +709,29 @@ pub async fn build_config(
         );
     }
     Ok(config)
+}
+
+/// `(players_per_team, min_players_to_ready)` for a tournament.
+///
+/// §6.3/§12-Q3: team size comes from the admin-editable game config — roster
+/// size must not widen the server (an 8-man roster is still 5v5). The full
+/// team must ready by default; `min_players_to_ready` lowers that, never
+/// below 1 or above the team size.
+pub(crate) fn team_size(
+    settings: &GameServerSettings,
+    game: Option<&portal_db::entities::GameRow>,
+) -> (u32, u32) {
+    let players_per_team = settings
+        .players_per_team
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=16).contains(n))
+        .or_else(|| game.and_then(|game| u32::try_from(game.team_size_default).ok()))
+        .unwrap_or(5);
+    let min_players_to_ready = settings
+        .min_players_to_ready
+        .and_then(|n| u32::try_from(n).ok())
+        .map_or(players_per_team, |n| n.clamp(1, players_per_team));
+    (players_per_team, min_players_to_ready)
 }
 
 /// Key in a stored match config marking a resumed series (portal-only).
@@ -1082,11 +1090,36 @@ async fn process_event(
             crate::pug_flow::on_match_live(state, reservation.match_id).await;
             broadcast_reservation_by_id(state, reservation.id).await;
         }
+        "backup_loaded" => {
+            // MatchZy has finished a restore (rosters included): put the
+            // substitutions the backup predates back.
+            if let Some(server_id) = reservation.server_id {
+                crate::substitution_flow::on_backup_loaded(
+                    state,
+                    reservation,
+                    server_id,
+                    event.map_number,
+                    event.round_number,
+                )
+                .await;
+            }
+        }
         "round_end" => {
             state.server_reservation_repo.touch(reservation.id).await?;
             broadcast_live_score(state, reservation, &event.payload, None);
-            // Halftime-blocked roster edits retry on the next round (§6.8).
-            retry_applying_substitutions(state, reservation).await;
+            // Retries a re-apply MatchZy did not confirm (only after its
+            // backup_loaded), and gives up on one that never loads.
+            if let Some(server_id) = reservation.server_id {
+                crate::substitution_flow::reapply_if_due(state, reservation, server_id).await;
+            }
+            // Halftime-blocked roster edits retry on the next round, and a
+            // swap's removal half runs here so nobody is kicked mid-round.
+            retry_applying_substitutions(
+                state,
+                reservation,
+                crate::substitution_flow::ApplyTrigger::RoundEnd,
+            )
+            .await;
         }
         "map_result" => {
             state.server_reservation_repo.touch(reservation.id).await?;
@@ -1528,7 +1561,7 @@ fn broadcast_live_score(
     }
 }
 
-async fn get_match(
+pub(crate) async fn get_match(
     state: &AppState,
     match_id: TournamentMatchId,
 ) -> Result<TournamentMatch, DomainError> {
@@ -1775,28 +1808,11 @@ pub async fn run_reservation_pass(state: &AppState) -> ReservationPassSummary {
         }
     }
 
-    // 3c. Halftime-parked substitutions: retry (round_end also retries,
-    //     but a silent server should not strand them — review minor).
-    match state.match_substitution_repo.list_applying(20).await {
-        Ok(applying) => {
-            for substitution in applying {
-                let Some(reservation_id) = substitution.reservation_id else {
-                    continue;
-                };
-                if let Ok(Some(reservation)) = state
-                    .server_reservation_repo
-                    .find_by_id(reservation_id)
-                    .await
-                {
-                    retry_applying_substitutions(state, &reservation).await;
-                }
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "lifecycle: substitution retry sweep failed");
-            summary.errors += 1;
-        }
-    }
+    // 3c. Substitutions still `applying` (halftime, agent trouble, a swap
+    //     waiting for its round end): retry, give up after a bounded number
+    //     of attempts, and settle rows whose reservation has ended.
+    summary.errors += crate::substitution_flow::sweep_applying(state).await;
+    summary.errors += crate::substitution_flow::sweep_substitution_reapplies(state).await;
 
     // 4. Unprocessed events (a processing failure left them queued, §6.4):
     //    one retry, then park with the recorded error.
@@ -2186,437 +2202,23 @@ fn tally_finished_maps(
     (p1 + p2, p1, p2)
 }
 
-// =============================================================================
-// Mid-series substitutions (§6.8)
-// =============================================================================
-
-/// Errors here are user-facing (`InvalidState`/`NotAuthorized`/`Conflict`).
-#[allow(clippy::too_many_lines)]
-pub async fn request_substitution(
-    state: &AppState,
-    match_id: TournamentMatchId,
-    requester_user: portal_core::ids::UserId,
-    requester_player: portal_core::ids::PlayerId,
-    player_out: portal_core::ids::PlayerId,
-    player_in: Option<portal_core::ids::PlayerId>,
-) -> Result<portal_domain::entities::MatchSubstitution, DomainError> {
-    use portal_core::types::SubstitutionStatus;
-    use portal_domain::repositories::{CreateMatchSubstitution, MatchSubstitutionRepository};
-
-    let match_ = get_match(state, match_id).await?;
-    let reservation = state
-        .server_reservation_repo
-        .find_live_by_match(match_id)
-        .await?
-        .ok_or_else(|| {
-            DomainError::InvalidState(
-                "substitutions are only available while a server is assigned".into(),
-            )
-        })?;
-    if !matches!(
-        reservation.status,
-        ReservationStatus::Ready | ReservationStatus::Live
-    ) {
-        return Err(DomainError::InvalidState(
-            "the server is not ready yet — request the substitution once it is".into(),
-        ));
-    }
-
-    // Which side is the outgoing player on?
-    let mut side: Option<(TournamentRegistrationId, bool)> = None;
-    for (reg_id, is_team1) in [
-        (match_.participant1_registration_id, true),
-        (match_.participant2_registration_id, false),
-    ] {
-        let Some(reg_id) = reg_id else { continue };
-        if effective_player_ids(state, match_id, reg_id)
-            .await?
-            .contains(&player_out)
-        {
-            side = Some((reg_id, is_team1));
-            break;
-        }
-    }
-    let Some((registration_id, is_team1)) = side else {
-        return Err(DomainError::InvalidState(
-            "the outgoing player is not in this match's effective roster".into(),
-        ));
-    };
-
-    // Authority: captain / owner / active delegate / solo player (§6.8
-    // reuses the veto authority chain).
-    state
-        .veto_authorization_service
-        .can_act_for_registration(registration_id, requester_user, requester_player)
-        .await
-        .map_err(|_| {
-            DomainError::NotAuthorized(
-                "only the captain (or a veto delegate) can request substitutions".into(),
-            )
-        })?;
-
-    // Validate the incoming player: on the same team-season roster, has a
-    // linked Steam ID, and is not already listed on either side.
-    let incoming: Option<(portal_core::ids::PlayerId, String, String)> = if let Some(player_in) =
-        player_in
-    {
-        let reg = state
-            .registration_service
-            .get_registration(registration_id)
-            .await?;
-        let Some(team_season_id) = reg.team_season_id else {
-            return Err(DomainError::InvalidState(
-                "solo registrations cannot substitute".into(),
-            ));
-        };
-        let members = state
-            .league_team_member_repo
-            .list_members_with_players(team_season_id)
-            .await?;
-        if !members.iter().any(|m| m.player_id == player_in) {
-            return Err(DomainError::InvalidState(
-                "the substitute must be on the team-season roster (non-roster \
-                 emergency subs are admin-only)"
-                    .into(),
-            ));
-        }
-        for (other_reg, _) in [
-            (match_.participant1_registration_id, true),
-            (match_.participant2_registration_id, false),
-        ] {
-            if let Some(other_reg) = other_reg
-                && effective_player_ids(state, match_id, other_reg)
-                    .await?
-                    .contains(&player_in)
-            {
-                return Err(DomainError::Conflict(
-                    "that player is already in the match".into(),
-                ));
-            }
-        }
-        let player = state.player_service.get_player(player_in).await?;
-        let steam64 = player
-            .steam_id
-            .as_deref()
-            .and_then(|sid| sid.parse::<u64>().ok())
-            .ok_or_else(|| {
-                DomainError::InvalidState(format!("{} has no linked Steam ID", player.display_name))
-            })?;
-        Some((player_in, steam64.to_string(), player.display_name))
-    } else {
-        None
-    };
-
-    // Substitutions take effect from the next game (completed games count).
-    let completed = state
-        .tournament_match_game_repo
-        .count_completed(match_id)
-        .await
-        .unwrap_or(0);
-    let from_game_number = i32::try_from(completed).unwrap_or(0) + 1;
-
-    // Policy gate (§6.8): roster subs apply immediately by default.
-    let tournament = state
-        .tournament_service
-        .get_tournament(match_.tournament_id)
-        .await?;
-    let settings = GameServerSettings::from_tournament_settings(&tournament.settings);
-    let initial_status = if settings.substitution_policy_admin_approval() {
-        SubstitutionStatus::AwaitingApproval
-    } else {
-        SubstitutionStatus::Pending
-    };
-
-    let substitution = state
-        .match_substitution_repo
-        .create(CreateMatchSubstitution {
-            id: portal_core::ids::MatchSubstitutionId::new(),
-            match_id,
-            registration_id,
-            reservation_id: Some(reservation.id),
-            player_out_id: player_out,
-            player_in_id: player_in,
-            from_game_number,
-            status: initial_status,
-            requested_by: requester_user,
-        })
-        .await?;
-
-    if initial_status == SubstitutionStatus::Pending {
-        apply_substitution(state, &substitution, is_team1, incoming).await?;
-    }
-    state
-        .match_substitution_repo
-        .find_by_id(substitution.id)
-        .await?
-        .ok_or_else(|| DomainError::Internal("substitution vanished".into()))
-}
-
-/// The players currently listed for a registration: roster (or solo) with
-/// applied substitutions swapped in (§6.8 consistency rule).
-pub(crate) async fn effective_player_ids(
-    state: &AppState,
-    match_id: TournamentMatchId,
-    registration_id: TournamentRegistrationId,
-) -> Result<Vec<portal_core::ids::PlayerId>, DomainError> {
-    use portal_domain::repositories::MatchSubstitutionRepository;
-
-    let reg = state
-        .registration_service
-        .get_registration(registration_id)
-        .await?;
-    let mut players: Vec<portal_core::ids::PlayerId> = Vec::new();
-    if let Some(team_season_id) = reg.team_season_id {
-        players.extend(
-            state
-                .league_team_member_repo
-                .list_members_with_players(team_season_id)
-                .await?
-                .into_iter()
-                .map(|m| m.player_id),
-        );
-    } else if let Some(adhoc_uuid) = reg.adhoc_team_id {
-        // Ad-hoc rosters (PUG containers): the members ARE the lineup.
-        // Review C1: without this arm every PUG produced an empty roster
-        // and died in config validation before reaching a server.
-        use portal_domain::repositories::pug::AdhocTeamRepository as _;
-        players.extend(
-            state
-                .adhoc_team_repo
-                .list_members(portal_core::AdhocTeamId::from_uuid(adhoc_uuid))
-                .await?
-                .into_iter()
-                .map(|m| m.player_id),
-        );
-    } else if let Some(player_id) = reg.player_id {
-        players.push(player_id);
-    }
-    for sub in state
-        .match_substitution_repo
-        .list_applied_by_match(match_id)
-        .await?
-        .into_iter()
-        .filter(|sub| sub.registration_id == registration_id)
-    {
-        players.retain(|p| *p != sub.player_out_id);
-        if let Some(player_in) = sub.player_in_id {
-            players.push(player_in);
-        }
-    }
-    Ok(players)
-}
-
-/// Send the roster edit to the server. Halftime rejections keep the row in
-/// `applying`; round_end processing and the lifecycle pass retry it.
-async fn apply_substitution(
-    state: &AppState,
-    substitution: &portal_domain::entities::MatchSubstitution,
-    is_team1: bool,
-    incoming: Option<(portal_core::ids::PlayerId, String, String)>,
-) -> Result<(), DomainError> {
-    use crate::websocket::agent_manager::AgentCommand;
-    use portal_core::types::SubstitutionStatus;
-    use portal_domain::repositories::MatchSubstitutionRepository;
-
-    let Some(reservation_id) = substitution.reservation_id else {
-        return Err(DomainError::InvalidState(
-            "substitution has no reservation".into(),
-        ));
-    };
-    let Some(reservation) = state
-        .server_reservation_repo
-        .find_by_id(reservation_id)
-        .await?
-    else {
-        return Err(DomainError::InvalidState("reservation vanished".into()));
-    };
-    let Some(server_id) = reservation.server_id else {
-        return Err(DomainError::InvalidState(
-            "reservation has no server".into(),
-        ));
-    };
-
-    state
-        .match_substitution_repo
-        .set_status(substitution.id, SubstitutionStatus::Applying, None, None)
-        .await?;
-
-    let out_player = state
-        .player_service
-        .get_player(substitution.player_out_id)
-        .await?;
-    let out_steam = out_player.steam_id.clone().unwrap_or_default();
-    let team = if is_team1 { "team1" } else { "team2" };
-    let add = incoming
-        .as_ref()
-        .map(|(_, steam64, name)| vec![(steam64.clone(), team.to_string(), name.clone())])
-        .unwrap_or_default();
-
-    let outcome = state
-        .agent_manager
-        .send_command(
-            server_id,
-            AgentCommand::RosterEdit {
-                remove: vec![out_steam],
-                add,
-            },
-        )
-        .await;
-
-    match outcome {
-        Ok(result) if result.ok => {
-            let output = result.output.unwrap_or_default();
-            // MatchZy blocks roster commands during halftime (§2.1); the
-            // console output is our only signal. Best-effort detection.
-            if output.to_ascii_lowercase().contains("halftime") {
-                tracing::info!(substitution_id = %substitution.id,
-                    "roster edit blocked by halftime; will retry");
-                return Ok(());
-            }
-            state
-                .match_substitution_repo
-                .mark_applied(substitution.id, Utc::now())
-                .await?;
-            // Short-handed: lower the in-server ready threshold (§6.8).
-            if incoming.is_none() {
-                let remaining = effective_player_ids(
-                    state,
-                    substitution.match_id,
-                    substitution.registration_id,
-                )
-                .await
-                .map(|p| p.len())
-                .unwrap_or(4);
-                let _ = state
-                    .agent_manager
-                    .send_command(
-                        server_id,
-                        AgentCommand::Exec {
-                            command: format!("css_readyrequired {}", remaining.min(5)),
-                        },
-                    )
-                    .await;
-            }
-            broadcast_lineup_update(state, substitution.match_id);
-            Ok(())
-        }
-        Ok(result) => {
-            let reason = result.error.or(result.output).unwrap_or_default();
-            state
-                .match_substitution_repo
-                .set_status(
-                    substitution.id,
-                    SubstitutionStatus::Applying,
-                    Some(&reason),
-                    None,
-                )
-                .await?;
-            Ok(())
-        }
-        Err(e) => {
-            state
-                .match_substitution_repo
-                .set_status(
-                    substitution.id,
-                    SubstitutionStatus::Applying,
-                    Some(&e.to_string()),
-                    None,
-                )
-                .await?;
-            Ok(())
-        }
-    }
-}
-
-/// Retry `applying` substitutions for a reservation (called on round_end
-/// and from the lifecycle pass — the halftime-retry loop, §6.8).
-pub async fn retry_applying_substitutions(state: &AppState, reservation: &ServerReservation) {
-    use portal_domain::repositories::MatchSubstitutionRepository;
-
-    let Ok(applying) = state
-        .match_substitution_repo
-        .list_applying_by_reservation(reservation.id)
-        .await
-    else {
-        return;
-    };
-    for substitution in applying {
-        let Ok(match_) = get_match(state, substitution.match_id).await else {
-            continue;
-        };
-        let is_team1 = match_.participant1_registration_id == Some(substitution.registration_id);
-        let incoming = match substitution.player_in_id {
-            Some(player_in) => match state.player_service.get_player(player_in).await {
-                Ok(player) => player
-                    .steam_id
-                    .as_deref()
-                    .and_then(|sid| sid.parse::<u64>().ok())
-                    .map(|steam64| (player_in, steam64.to_string(), player.display_name)),
-                Err(_) => None,
-            },
-            None => None,
-        };
-        if substitution.player_in_id.is_some() && incoming.is_none() {
-            continue;
-        }
-        if let Err(e) = apply_substitution(state, &substitution, is_team1, incoming).await {
-            tracing::warn!(substitution_id = %substitution.id, error = %e,
-                "substitution retry failed");
-        }
-    }
-}
-
-fn broadcast_lineup_update(state: &AppState, match_id: TournamentMatchId) {
-    if let Some(lobby) = state.veto_lobby_manager.get_lobby(&match_id) {
-        lobby.broadcast(LobbyBroadcast::LineupUpdate);
-    }
-}
-
-/// Apply an admin-approved substitution (status already reset to pending).
-pub async fn approve_and_apply(
-    state: &AppState,
-    substitution_id: portal_core::ids::MatchSubstitutionId,
-) -> Result<(), DomainError> {
-    use portal_domain::repositories::MatchSubstitutionRepository;
-
-    let Some(substitution) = state
-        .match_substitution_repo
-        .find_by_id(substitution_id)
-        .await?
-    else {
-        return Err(DomainError::InvalidState("substitution not found".into()));
-    };
-    let match_ = get_match(state, substitution.match_id).await?;
-    let is_team1 = match_.participant1_registration_id == Some(substitution.registration_id);
-    let incoming = match substitution.player_in_id {
-        Some(player_in) => {
-            let player = state.player_service.get_player(player_in).await?;
-            let steam64 = player
-                .steam_id
-                .as_deref()
-                .and_then(|sid| sid.parse::<u64>().ok())
-                .ok_or_else(|| {
-                    DomainError::InvalidState(format!(
-                        "{} has no linked Steam ID",
-                        player.display_name
-                    ))
-                })?;
-            Some((player_in, steam64.to_string(), player.display_name))
-        }
-        None => None,
-    };
-    apply_substitution(state, &substitution, is_team1, incoming).await
-}
+// Mid-series substitutions (§6.8) live in `crate::substitution_flow`.
+pub use crate::substitution_flow::{
+    SubstitutionSide, approve_and_apply, effective_player_ids, retry_applying_substitutions,
+    substitution_options,
+};
 
 /// Restore a round backup onto the reservation's server (admin, Phase 4).
 ///
 /// Picks the newest backup at or before `before_round` (or the latest),
-/// mints a fresh config token, and drives `matchzy_loadbackup_url`.
+/// mints a fresh config token, and drives `matchzy_loadbackup_url`. The
+/// backup carries its own roster, so the match's substitutions are then
+/// re-applied; returns the file and a note on that.
 pub async fn restore_backup(
     state: &AppState,
     match_id: TournamentMatchId,
     before_round: Option<i32>,
-) -> Result<String, DomainError> {
+) -> Result<(String, Option<String>), DomainError> {
     use crate::websocket::agent_manager::AgentCommand;
     use portal_domain::repositories::ServerEventRepository;
 
@@ -2671,7 +2273,15 @@ pub async fn restore_backup(
         )
         .await?;
     if outcome.ok {
-        Ok(filename)
+        let note = crate::substitution_flow::schedule_reapply_after_restore(
+            state,
+            &reservation,
+            backup.payload.get("storage_key").and_then(|k| k.as_str()),
+            backup.map_number,
+            backup.round_number,
+        )
+        .await;
+        Ok((filename, note))
     } else {
         Err(DomainError::Conflict(
             outcome
@@ -2680,66 +2290,6 @@ pub async fn restore_backup(
                 .unwrap_or_else(|| "restore failed".into()),
         ))
     }
-}
-
-/// Roster options for the substitution picker (§7.2): per side, the
-/// currently listed players and the bench (rostered, not listed).
-pub struct SubstitutionSide {
-    pub registration_id: TournamentRegistrationId,
-    pub participant_name: String,
-    pub active: Vec<(portal_core::ids::PlayerId, String)>,
-    pub bench: Vec<(portal_core::ids::PlayerId, String, bool)>,
-}
-
-pub async fn substitution_options(
-    state: &AppState,
-    match_id: TournamentMatchId,
-) -> Result<Vec<SubstitutionSide>, DomainError> {
-    let match_ = get_match(state, match_id).await?;
-    let mut sides = Vec::new();
-    for reg_id in [
-        match_.participant1_registration_id,
-        match_.participant2_registration_id,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let reg = state.registration_service.get_registration(reg_id).await?;
-        let active_ids = effective_player_ids(state, match_id, reg_id).await?;
-        let mut active = Vec::new();
-        for player_id in &active_ids {
-            if let Ok(player) = state.player_service.get_player(*player_id).await {
-                active.push((*player_id, player.display_name));
-            }
-        }
-        let mut bench = Vec::new();
-        if let Some(team_season_id) = reg.team_season_id {
-            for member in state
-                .league_team_member_repo
-                .list_members_with_players(team_season_id)
-                .await?
-            {
-                if active_ids.contains(&member.player_id) {
-                    continue;
-                }
-                let has_steam = state
-                    .player_service
-                    .get_player(member.player_id)
-                    .await
-                    .ok()
-                    .and_then(|p| p.steam_id)
-                    .is_some_and(|sid| sid.parse::<u64>().is_ok());
-                bench.push((member.player_id, member.display_name, has_steam));
-            }
-        }
-        sides.push(SubstitutionSide {
-            registration_id: reg_id,
-            participant_name: reg.participant_name,
-            active,
-            bench,
-        });
-    }
-    Ok(sides)
 }
 
 #[cfg(test)]

@@ -7,7 +7,10 @@ use portal_core::ids::{
     GameId, GameServerId, MatchSubstitutionId, PlayerId, ServerBookingId, ServerEventId,
     ServerReservationId, TournamentId, TournamentMatchId, TournamentRegistrationId, UserId,
 };
-use portal_core::types::{AgentGamestate, GameServerStatus, ReservationStatus, SubstitutionStatus};
+use portal_core::types::{
+    AgentGamestate, GameServerStatus, ReservationStatus, SubstitutionKind, SubstitutionSource,
+    SubstitutionStatus,
+};
 use std::net::IpAddr;
 
 use crate::entities::{
@@ -209,6 +212,36 @@ pub struct CreateServerReservation {
 }
 
 /// Repository for match server reservations.
+/// A restore whose substitutions must be re-applied once it has loaded.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleSubstitutionReapply<'a> {
+    pub generation: uuid::Uuid,
+    pub backup_key: Option<&'a str>,
+    /// The backup's map and round, as MatchZy's `backup_loaded` reports
+    /// them (`None`: unknown, any `backup_loaded` matches).
+    pub map_number: Option<i32>,
+    pub round_number: Option<i32>,
+    pub note: &'a str,
+}
+
+/// Re-applying a match's substitutions after a MatchZy backup restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstitutionReapply {
+    /// The scheduled restore this state belongs to.
+    pub generation: Option<uuid::Uuid>,
+    /// When the restore was requested; `None` once nothing is outstanding.
+    pub since: Option<DateTime<Utc>>,
+    /// Storage key of the restored backup (its rosters are what MatchZy
+    /// has after the restore).
+    pub backup_key: Option<String>,
+    /// When MatchZy reported the restore loaded.
+    pub loaded_at: Option<DateTime<Utc>>,
+    /// The latest outcome, for the admin views.
+    pub note: Option<String>,
+    /// When the re-apply was abandoned.
+    pub gave_up_at: Option<DateTime<Utc>>,
+}
+
 #[async_trait]
 pub trait ServerReservationRepository: Send + Sync + 'static {
     /// Create a queued (`pending`, serverless) reservation. Fails on the
@@ -391,6 +424,57 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
     /// Touch `updated_at` (event-activity marker for staleness detection).
     async fn touch(&self, id: ServerReservationId) -> Result<(), DomainError>;
 
+    /// Schedule re-applying the match's substitutions after a backup
+    /// restore, as generation `generation`: outstanding from now, waiting
+    /// for MatchZy's `backup_loaded` for `map_number`/`round_number`. Any
+    /// earlier restore's re-apply is superseded.
+    async fn schedule_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        schedule: ScheduleSubstitutionReapply<'_>,
+    ) -> Result<(), DomainError>;
+
+    /// MatchZy reported a restore of `map_number`/`round_number` loaded.
+    /// Returns the generation it was matched to, `None` when no outstanding
+    /// restore is for that map and round (a superseded restore's event).
+    async fn mark_substitutions_reapply_loaded(
+        &self,
+        id: ServerReservationId,
+        map_number: Option<i32>,
+        round_number: Option<i32>,
+    ) -> Result<Option<uuid::Uuid>, DomainError>;
+
+    /// Claim an outstanding, loaded re-apply for one attempt (a lease, so
+    /// two events do not both send it). `None` when there is nothing to do.
+    async fn claim_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError>;
+
+    /// Record the outcome of an attempt for `generation`; a no-op when a
+    /// later restore has superseded it. `finished` (done or given up)
+    /// clears the outstanding re-apply; otherwise it stays, unclaimed.
+    async fn settle_substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+        generation: uuid::Uuid,
+        note: &str,
+        finished: bool,
+        gave_up: bool,
+    ) -> Result<bool, DomainError>;
+
+    /// The re-apply state, `None` when no restore ever needed one.
+    async fn substitutions_reapply(
+        &self,
+        id: ServerReservationId,
+    ) -> Result<Option<SubstitutionReapply>, DomainError>;
+
+    /// Reservations with a re-apply outstanding since before `cutoff`.
+    async fn list_overdue_substitutions_reapply(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<ServerReservationId>, DomainError>;
+
     /// Reservations still waiting for a server.
     async fn list_pending(&self, limit: i64) -> Result<Vec<ServerReservation>, DomainError>;
 
@@ -482,11 +566,31 @@ pub struct CreateMatchSubstitution {
     pub match_id: TournamentMatchId,
     pub registration_id: TournamentRegistrationId,
     pub reservation_id: Option<ServerReservationId>,
-    pub player_out_id: PlayerId,
+    pub kind: SubstitutionKind,
+    pub source: SubstitutionSource,
+    pub player_out_id: Option<PlayerId>,
     pub player_in_id: Option<PlayerId>,
     pub from_game_number: i32,
     pub status: SubstitutionStatus,
     pub requested_by: UserId,
+    pub reason: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// The states a substitution may move to `to` from. Cancelling and
+/// rejecting also need the incoming player not to be on the server yet
+/// (the repository checks `in_applied_at`).
+#[must_use]
+pub const fn substitution_status_sources(to: SubstitutionStatus) -> &'static [&'static str] {
+    match to {
+        SubstitutionStatus::Pending => &["awaiting_approval"],
+        SubstitutionStatus::Applying | SubstitutionStatus::Failed => &["pending", "applying"],
+        SubstitutionStatus::Applied => &["pending", "applying"],
+        SubstitutionStatus::Cancelled | SubstitutionStatus::Rejected => {
+            &["pending", "awaiting_approval", "applying"]
+        }
+        SubstitutionStatus::AwaitingApproval => &[],
+    }
 }
 
 /// Repository for mid-series substitutions (§6.8).
@@ -512,6 +616,37 @@ pub trait MatchSubstitutionRepository: Send + Sync + 'static {
         match_id: TournamentMatchId,
     ) -> Result<Vec<MatchSubstitution>, DomainError>;
 
+    /// Applied and applying substitutions for a match, oldest first: what
+    /// the effective player lists (and every config rebuild) are made of.
+    async fn list_effective_by_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<MatchSubstitution>, DomainError>;
+
+    /// Record a failed apply attempt (and its reason); returns the new
+    /// attempt count. The status is left as it is.
+    async fn record_attempt(
+        &self,
+        id: MatchSubstitutionId,
+        failure_reason: &str,
+    ) -> Result<i32, DomainError>;
+
+    /// The incoming player is on the server (a swap may still be waiting
+    /// for its removal half). Only an `applying` row; `false` when the row
+    /// was withdrawn meanwhile.
+    async fn mark_in_applied(
+        &self,
+        id: MatchSubstitutionId,
+        at: DateTime<Utc>,
+    ) -> Result<bool, DomainError>;
+
+    /// Point an unapplied substitution at a (new) reservation.
+    async fn set_reservation(
+        &self,
+        id: MatchSubstitutionId,
+        reservation_id: Option<ServerReservationId>,
+    ) -> Result<(), DomainError>;
+
     /// All `applying` rows (lifecycle retry sweep).
     async fn list_applying(&self, limit: i64) -> Result<Vec<MatchSubstitution>, DomainError>;
 
@@ -521,19 +656,23 @@ pub trait MatchSubstitutionRepository: Send + Sync + 'static {
         reservation_id: ServerReservationId,
     ) -> Result<Vec<MatchSubstitution>, DomainError>;
 
+    /// Move a row to `status`, only from the states that may lead there
+    /// (see [`substitution_status_sources`]). `false` when the row was not
+    /// in one of them: a cancel, reject or apply got there first.
     async fn set_status(
         &self,
         id: MatchSubstitutionId,
         status: SubstitutionStatus,
         failure_reason: Option<&str>,
         approved_by: Option<UserId>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 
+    /// Mark a `pending`/`applying` row applied; `false` when it was not.
     async fn mark_applied(
         &self,
         id: MatchSubstitutionId,
         at: DateTime<Utc>,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 }
 
 /// A new audit row for an admin console command.
@@ -562,5 +701,11 @@ pub trait AdminServerCommandRepository: Send + Sync + 'static {
         &self,
         server_id: GameServerId,
         limit: i64,
+    ) -> Result<Vec<AdminServerCommand>, DomainError>;
+    /// Raw `matchzy_addplayer`/`matchzy_removeplayer` lines run on any of a
+    /// match's reservations, oldest first.
+    async fn list_roster_commands_by_match(
+        &self,
+        match_id: TournamentMatchId,
     ) -> Result<Vec<AdminServerCommand>, DomainError>;
 }

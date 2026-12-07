@@ -381,6 +381,11 @@ pub struct SendCommandResponse {
     pub ok: bool,
     /// The server's reply (or the agent's error).
     pub output: String,
+    /// For `matchzy_addplayer`/`matchzy_removeplayer`: whether the portal
+    /// recorded it as an admin substitution (so a Reload keeps it), or why
+    /// not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub substitution_note: Option<String>,
 }
 
 // =============================================================================
@@ -1260,6 +1265,20 @@ pub async fn send_command(
     );
     let reservation = live_reservation(&state, id).await;
     let (ok, output) = exec(&state, id, &command).await;
+    // Decision D4: a roster edit the server accepted becomes an admin
+    // substitution, so Reload and re-queue keep it.
+    let substitution_note = if ok {
+        crate::substitution_flow::record_console_roster_command(
+            &state,
+            reservation.as_ref(),
+            auth.user_id,
+            &command,
+            &output,
+        )
+        .await
+    } else {
+        None
+    };
     audit(
         &state,
         id,
@@ -1274,7 +1293,11 @@ pub async fn send_command(
     .await;
 
     Ok(Json(DataResponse::new(
-        SendCommandResponse { ok, output },
+        SendCommandResponse {
+            ok,
+            output,
+            substitution_note,
+        },
         request_id,
     )))
 }

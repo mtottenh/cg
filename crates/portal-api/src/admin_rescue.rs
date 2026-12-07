@@ -19,7 +19,9 @@ use crate::handlers::veto::resolve_match_veto_format;
 use crate::state::AppState;
 use crate::websocket::agent_manager::AgentCommand;
 use chrono::{DateTime, Duration, Utc};
-use portal_core::types::{BracketType, ReservationStatus, TournamentMatchStatus};
+use portal_core::types::{
+    BracketType, ReservationStatus, SubstitutionSource, TournamentMatchStatus,
+};
 use portal_core::{DomainError, TournamentMatchId, TournamentRegistrationId};
 use portal_db::adapters::PgMatchRescueRepository;
 use portal_domain::entities::ServerReservation;
@@ -555,7 +557,9 @@ pub struct RosterCheckPlayer {
     pub steam_id: Option<String>,
     /// Whether the player can be put in the server's whitelist.
     pub valid: bool,
-    /// `roster` or `substitution`.
+    /// `roster`, `substitution` (a captain's), `admin` (an admin's, through
+    /// the portal) or `console` (a raw `matchzy_addplayer` the portal
+    /// recorded).
     pub source: String,
     /// Why the player is not valid, when they are not.
     pub problem: Option<String>,
@@ -582,6 +586,58 @@ pub struct RosterCheckResponse {
     pub teams: Vec<RosterCheckTeam>,
     /// Problems that are not about one team (e.g. the veto has not finished).
     pub problems: Vec<String>,
+    /// Raw `matchzy_addplayer`/`matchzy_removeplayer` lines admins ran on
+    /// this match's servers. Those the portal could match to a player are
+    /// in `teams`; one for a Steam ID without a portal account is not, and
+    /// a Reload drops it.
+    pub console_roster_commands: Vec<ConsoleRosterCommandEntry>,
+    /// The live server's re-apply after a backup restore, if one happened.
+    pub substitutions_reapply: Option<SubstitutionReapplyStatus>,
+}
+
+/// Putting the substitutions back after a MatchZy backup restore.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SubstitutionReapplyStatus {
+    /// When the restore was requested, while the re-apply is outstanding.
+    pub pending_since: Option<DateTime<Utc>>,
+    /// When MatchZy reported the restore loaded (`backup_loaded`).
+    pub loaded_at: Option<DateTime<Utc>>,
+    /// The latest outcome, in words.
+    pub note: Option<String>,
+    /// Set when the portal gave up: the substitutions must be re-added.
+    pub gave_up_at: Option<DateTime<Utc>>,
+}
+
+impl From<portal_domain::repositories::SubstitutionReapply> for SubstitutionReapplyStatus {
+    fn from(r: portal_domain::repositories::SubstitutionReapply) -> Self {
+        Self {
+            pending_since: r.since,
+            loaded_at: r.loaded_at,
+            note: r.note,
+            gave_up_at: r.gave_up_at,
+        }
+    }
+}
+
+async fn substitutions_reapply_of(
+    state: &AppState,
+    reservation_id: portal_core::ids::ServerReservationId,
+) -> Option<SubstitutionReapplyStatus> {
+    state
+        .server_reservation_repo
+        .substitutions_reapply(reservation_id)
+        .await
+        .ok()
+        .flatten()
+        .map(Into::into)
+}
+
+/// A raw console roster command run on the match's server.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConsoleRosterCommandEntry {
+    pub command: String,
+    pub ok: bool,
+    pub created_at: String,
 }
 
 impl RosterCheckResponse {
@@ -616,7 +672,7 @@ async fn roster_check_team(
     match_: &TournamentMatch,
     registration_id: TournamentRegistrationId,
     fallback_name: &str,
-    substitutes: &[portal_core::ids::PlayerId],
+    substitutes: &std::collections::HashMap<portal_core::ids::PlayerId, &'static str>,
     min_players_to_ready: u32,
 ) -> Result<RosterCheckTeam, ApiError> {
     let name = state
@@ -642,12 +698,11 @@ async fn roster_check_team(
             display_name: player.display_name,
             steam_id,
             valid,
-            source: if substitutes.contains(&player_id) {
-                "substitution"
-            } else {
-                "roster"
-            }
-            .to_string(),
+            source: substitutes
+                .get(&player_id)
+                .copied()
+                .unwrap_or("roster")
+                .to_string(),
             problem,
         });
     }
@@ -695,25 +750,14 @@ async fn roster_check_for(
         .await?;
     let settings = GameServerSettings::from_tournament_settings(&tournament.settings);
     // Same resolution as `game_server_flow::build_config`.
-    let players_per_team = settings
-        .players_per_team
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=16).contains(n))
-        .or(
-            match state
-                .game_repo
-                .find_by_id(tournament.game_id.as_uuid())
-                .await
-            {
-                Ok(Some(game)) => u32::try_from(game.team_size_default).ok(),
-                _ => None,
-            },
-        )
-        .unwrap_or(5);
-    let min_players_to_ready = settings
-        .min_players_to_ready
-        .and_then(|n| u32::try_from(n).ok())
-        .map_or(players_per_team, |n| n.clamp(1, players_per_team));
+    let game_row = state
+        .game_repo
+        .find_by_id(tournament.game_id.as_uuid())
+        .await
+        .ok()
+        .flatten();
+    let (players_per_team, min_players_to_ready) =
+        game_server_flow::team_size(&settings, game_row.as_ref());
 
     let mut problems = Vec::new();
     if !state.gameserver_enabled {
@@ -727,13 +771,22 @@ async fn roster_check_for(
         }
     }
 
-    let substitutes: Vec<portal_core::ids::PlayerId> = state
+    // Who came in through a substitution, by its newest source.
+    let mut substitutes = std::collections::HashMap::new();
+    for sub in state
         .match_substitution_repo
-        .list_applied_by_match(match_.id)
+        .list_effective_by_match(match_.id)
         .await?
-        .into_iter()
-        .filter_map(|s| s.player_in_id)
-        .collect();
+    {
+        if let Some(player_in) = sub.player_in_id {
+            let source = match sub.source {
+                SubstitutionSource::Captain => "substitution",
+                SubstitutionSource::Admin => "admin",
+                SubstitutionSource::Console => "console",
+            };
+            substitutes.insert(player_in, source);
+        }
+    }
 
     let mut teams = Vec::with_capacity(2);
     for (registration_id, fallback) in [
@@ -762,6 +815,24 @@ async fn roster_check_for(
         }
     }
 
+    let console_roster_commands =
+        crate::substitution_flow::console_roster_commands(state, match_.id)
+            .await
+            .into_iter()
+            .map(|c| ConsoleRosterCommandEntry {
+                command: c.command,
+                ok: c.ok,
+                created_at: c.created_at.to_rfc3339(),
+            })
+            .collect();
+    let substitutions_reapply = match state
+        .server_reservation_repo
+        .find_live_by_match(match_.id)
+        .await?
+    {
+        Some(r) => substitutions_reapply_of(state, r.id).await,
+        None => None,
+    };
     let ok = problems.is_empty() && teams.iter().all(|t| t.problems.is_empty());
     Ok(RosterCheckResponse {
         ok,
@@ -769,6 +840,8 @@ async fn roster_check_for(
         min_players_to_ready,
         teams,
         problems,
+        console_roster_commands,
+        substitutions_reapply,
     })
 }
 
@@ -927,6 +1000,9 @@ pub struct DiagnosticsReservation {
     pub queue_position: Option<i64>,
     pub retry_count: i32,
     pub updated_at: DateTime<Utc>,
+    /// Putting the substitutions back after a backup restore, if one
+    /// happened on this reservation.
+    pub substitutions_reapply: Option<SubstitutionReapplyStatus>,
 }
 
 /// A pending schedule proposal.
@@ -1262,6 +1338,33 @@ pub async fn diagnostics(
         ));
     }
 
+    let substitutions_reapply = match &latest_reservation {
+        Some(r) => substitutions_reapply_of(state, r.id).await,
+        None => None,
+    };
+    if let Some(reapply) = &substitutions_reapply {
+        if reapply.gave_up_at.is_some() {
+            problems.push(problem(
+                "substitutions_reapply_failed",
+                "roster_check",
+                reapply.note.clone().unwrap_or_else(|| {
+                    "The substitutions were not put back after a backup restore.".into()
+                }),
+            ));
+        } else if reapply
+            .pending_since
+            .is_some_and(|since| since + Duration::minutes(2) < now)
+        {
+            problems.push(problem(
+                "substitutions_reapply_pending",
+                "roster_check",
+                reapply.note.clone().unwrap_or_else(|| {
+                    "The substitutions have not been put back after a backup restore yet.".into()
+                }),
+            ));
+        }
+    }
+
     let reservation = match latest_reservation {
         Some(r) => {
             let server_name = match r.server_id {
@@ -1291,6 +1394,7 @@ pub async fn diagnostics(
                 queue_position,
                 retry_count: r.retry_count,
                 updated_at: r.updated_at,
+                substitutions_reapply,
             })
         }
         None => None,

@@ -1757,8 +1757,9 @@ const REAPPLY_WINDOW_MINUTES: i64 = 30;
 /// A backup restore was issued: schedule putting the substitutions back.
 ///
 /// MatchZy's `matchzy_loadbackup_url` (`BackupManagement.cs`,
-/// `LoadBackupFromURL` → `RestoreRoundBackup`, shobhit-pathak/MatchZy @
-/// 42b71b0) replaces `matchzyTeam1`/`matchzyTeam2` with the backup's
+/// `LoadBackupFromURL` → `RestoreRoundBackup`, shobhit-pathak/MatchZy
+/// 0.9.1+ @ 14f21f4, which added `backup_loaded`; production runs 0.9.3)
+/// replaces `matchzyTeam1`/`matchzyTeam2` with the backup's
 /// rosters (the `team1`/`team2` entries, `GetTeamConfig`), and then either
 /// changes map (the restore runs again, rosters included, once the new map
 /// has loaded), queues the restore until the match goes live (warmup), or
@@ -1888,6 +1889,27 @@ pub async fn reapply_if_due(
             return ReapplyOutcome::NotDue;
         }
     };
+    // Once the reservation is over, its server may already host another
+    // match: never send it a roster edit. Close the re-apply quietly (no
+    // notice — the match it was for has finished).
+    if !reservation.status.is_live_state() {
+        if let Some(generation) = pending.generation
+            && let Err(e) = repo
+                .settle_substitutions_reapply(
+                    reservation.id,
+                    generation,
+                    "The reservation ended before the substitutions were put back after \
+                     the restore; nothing was sent.",
+                    true,
+                    false,
+                )
+                .await
+        {
+            tracing::warn!(reservation_id = %reservation.id, error = %e,
+                "could not close the substitution re-apply of a finished reservation");
+        }
+        return ReapplyOutcome::NotDue;
+    }
     let expired = pending.since.is_some_and(|since| {
         Utc::now() - since > chrono::Duration::minutes(REAPPLY_WINDOW_MINUTES)
     });

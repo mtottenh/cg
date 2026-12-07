@@ -2111,3 +2111,73 @@ async fn test_sweep_gives_up_a_restore_that_never_loads() {
     assert!(agent.commands("roster_edit").len() <= 1);
     agent.close().await;
 }
+
+/// Once the reservation is over its server may host another match, so the
+/// sweep must not send it a roster edit for an outstanding re-apply: the
+/// re-apply is closed quietly instead.
+#[tokio::test]
+async fn test_sweep_never_edits_the_roster_of_a_finished_reservation() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Finished box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, "Finished box", ReservationStatus::Live).await;
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    upload_backup(
+        &app,
+        reservation.matchzy_id,
+        3,
+        &[&steam_for(1), &steam_for(2)],
+        &[&steam_for(3), &steam_for(4)],
+    )
+    .await;
+    app.post_json(
+        &format!("/v1/matches/{}/server/restore", s.match_id),
+        &json!({}),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    // MatchZy reported the restore loaded, but the re-apply never got
+    // confirmed, and then the match ended.
+    let repo = &state.server_reservation_repo;
+    // upload_backup above is map 0, round 3.
+    repo.mark_substitutions_reapply_loaded(reservation.id, Some(0), Some(3))
+        .await
+        .unwrap()
+        .expect("matched");
+    repo.set_status(reservation.id, ReservationStatus::Completed)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE server_reservations SET substitutions_reapply_since = NOW() - INTERVAL '31 minutes' \
+         WHERE id = $1",
+    )
+    .bind(reservation.id.as_uuid())
+    .execute(app.pool())
+    .await
+    .unwrap();
+
+    let edits_before = agent.commands("roster_edit").len();
+    substitution_flow::sweep_substitution_reapplies(&state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        agent.commands("roster_edit").len(),
+        edits_before,
+        "no roster edit may reach a server after its reservation ended"
+    );
+    let after = repo
+        .substitutions_reapply(reservation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after.since.is_none(), "the re-apply is closed");
+    assert!(after.gave_up_at.is_none(), "closed quietly, not given up");
+    agent.close().await;
+}

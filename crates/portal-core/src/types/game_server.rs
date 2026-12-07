@@ -241,6 +241,102 @@ impl FromStr for SubstitutionStatus {
     }
 }
 
+/// What a substitution does to a side's player list (§6.8).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstitutionKind {
+    /// Add a player to the side; nobody leaves (the default).
+    #[default]
+    Add,
+    /// Add a player and remove another (the removal waits for a round end).
+    Swap,
+    /// Remove a player and play one short (lowers the ready count).
+    Short,
+    /// Remove a player without changing the ready count (an admin undoing an
+    /// add, or a raw-console `matchzy_removeplayer`).
+    Remove,
+}
+
+impl SubstitutionKind {
+    /// Whether this kind brings a player in.
+    #[must_use]
+    pub const fn adds(self) -> bool {
+        matches!(self, Self::Add | Self::Swap)
+    }
+
+    /// Whether this kind takes a player out.
+    #[must_use]
+    pub const fn removes(self) -> bool {
+        matches!(self, Self::Swap | Self::Short | Self::Remove)
+    }
+}
+
+impl fmt::Display for SubstitutionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Add => "add",
+            Self::Swap => "swap",
+            Self::Short => "short",
+            Self::Remove => "remove",
+        })
+    }
+}
+
+impl FromStr for SubstitutionKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "add" => Ok(Self::Add),
+            "swap" => Ok(Self::Swap),
+            "short" => Ok(Self::Short),
+            "remove" => Ok(Self::Remove),
+            _ => Err(format!("invalid substitution kind: {s}")),
+        }
+    }
+}
+
+/// Who created a substitution.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstitutionSource {
+    /// A captain, owner or veto delegate of the side.
+    #[default]
+    Captain,
+    /// A tournament admin through the portal.
+    Admin,
+    /// Recorded from a raw `matchzy_addplayer`/`matchzy_removeplayer` run
+    /// through the admin console passthrough.
+    Console,
+}
+
+impl fmt::Display for SubstitutionSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Captain => "captain",
+            Self::Admin => "admin",
+            Self::Console => "console",
+        })
+    }
+}
+
+impl FromStr for SubstitutionSource {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "captain" => Ok(Self::Captain),
+            "admin" => Ok(Self::Admin),
+            "console" => Ok(Self::Console),
+            _ => Err(format!("invalid substitution source: {s}")),
+        }
+    }
+}
+
 /// MatchZy `get5_status` gamestate, as reported in agent heartbeats.
 ///
 /// MatchZy owns this vocabulary (verified against v0.8.15 `G5API.cs`);

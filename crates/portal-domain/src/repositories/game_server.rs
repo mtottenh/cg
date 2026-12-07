@@ -7,7 +7,10 @@ use portal_core::ids::{
     GameId, GameServerId, MatchSubstitutionId, PlayerId, ServerBookingId, ServerEventId,
     ServerReservationId, TournamentId, TournamentMatchId, TournamentRegistrationId, UserId,
 };
-use portal_core::types::{AgentGamestate, GameServerStatus, ReservationStatus, SubstitutionStatus};
+use portal_core::types::{
+    AgentGamestate, GameServerStatus, ReservationStatus, SubstitutionKind, SubstitutionSource,
+    SubstitutionStatus,
+};
 use std::net::IpAddr;
 
 use crate::entities::{
@@ -482,11 +485,15 @@ pub struct CreateMatchSubstitution {
     pub match_id: TournamentMatchId,
     pub registration_id: TournamentRegistrationId,
     pub reservation_id: Option<ServerReservationId>,
-    pub player_out_id: PlayerId,
+    pub kind: SubstitutionKind,
+    pub source: SubstitutionSource,
+    pub player_out_id: Option<PlayerId>,
     pub player_in_id: Option<PlayerId>,
     pub from_game_number: i32,
     pub status: SubstitutionStatus,
     pub requested_by: UserId,
+    pub reason: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Repository for mid-series substitutions (§6.8).
@@ -511,6 +518,36 @@ pub trait MatchSubstitutionRepository: Send + Sync + 'static {
         &self,
         match_id: TournamentMatchId,
     ) -> Result<Vec<MatchSubstitution>, DomainError>;
+
+    /// Applied and applying substitutions for a match, oldest first: what
+    /// the effective player lists (and every config rebuild) are made of.
+    async fn list_effective_by_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<MatchSubstitution>, DomainError>;
+
+    /// Record a failed apply attempt (and its reason); returns the new
+    /// attempt count. The status is left as it is.
+    async fn record_attempt(
+        &self,
+        id: MatchSubstitutionId,
+        failure_reason: &str,
+    ) -> Result<i32, DomainError>;
+
+    /// The incoming player is on the server (a swap may still be waiting
+    /// for its removal half).
+    async fn mark_in_applied(
+        &self,
+        id: MatchSubstitutionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+
+    /// Point an unapplied substitution at a (new) reservation.
+    async fn set_reservation(
+        &self,
+        id: MatchSubstitutionId,
+        reservation_id: Option<ServerReservationId>,
+    ) -> Result<(), DomainError>;
 
     /// All `applying` rows (lifecycle retry sweep).
     async fn list_applying(&self, limit: i64) -> Result<Vec<MatchSubstitution>, DomainError>;
@@ -562,5 +599,11 @@ pub trait AdminServerCommandRepository: Send + Sync + 'static {
         &self,
         server_id: GameServerId,
         limit: i64,
+    ) -> Result<Vec<AdminServerCommand>, DomainError>;
+    /// Raw `matchzy_addplayer`/`matchzy_removeplayer` lines run on any of a
+    /// match's reservations, oldest first.
+    async fn list_roster_commands_by_match(
+        &self,
+        match_id: TournamentMatchId,
     ) -> Result<Vec<AdminServerCommand>, DomainError>;
 }

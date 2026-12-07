@@ -1449,13 +1449,19 @@ impl From<MatchSubstitutionRow> for MatchSubstitution {
             match_id: TournamentMatchId::from(row.match_id),
             registration_id: TournamentRegistrationId::from(row.registration_id),
             reservation_id: row.reservation_id.map(ServerReservationId::from),
-            player_out_id: PlayerId::from(row.player_out_id),
+            kind: row.kind.parse().unwrap_or_default(),
+            source: row.source.parse().unwrap_or_default(),
+            player_out_id: row.player_out_id.map(PlayerId::from),
             player_in_id: row.player_in_id.map(PlayerId::from),
             from_game_number: row.from_game_number,
             status: row.status.parse().unwrap_or_default(),
             requested_by: UserId::from(row.requested_by),
             approved_by: row.approved_by.map(UserId::from),
             failure_reason: row.failure_reason,
+            reason: row.reason,
+            warnings: serde_json::from_value(row.warnings).unwrap_or_default(),
+            attempts: row.attempts,
+            in_applied_at: row.in_applied_at,
             applied_at: row.applied_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -1483,19 +1489,23 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         let row = sqlx::query_as::<_, MatchSubstitutionRow>(
             "INSERT INTO match_substitutions \
                 (id, match_id, registration_id, reservation_id, player_out_id, player_in_id, \
-                 from_game_number, status, requested_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 from_game_number, status, requested_by, kind, source, reason, warnings) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              RETURNING *",
         )
         .bind(sub.id.as_uuid())
         .bind(sub.match_id.as_uuid())
         .bind(sub.registration_id.as_uuid())
         .bind(sub.reservation_id.map(|r| r.as_uuid()))
-        .bind(sub.player_out_id.as_uuid())
+        .bind(sub.player_out_id.map(|p| p.as_uuid()))
         .bind(sub.player_in_id.map(|p| p.as_uuid()))
         .bind(sub.from_game_number)
         .bind(sub.status.to_string())
         .bind(sub.requested_by.as_uuid())
+        .bind(sub.kind.to_string())
+        .bind(sub.source.to_string())
+        .bind(sub.reason)
+        .bind(serde_json::json!(sub.warnings))
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -1549,6 +1559,71 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
         .await
         .map_err(internal)?;
         Ok(rows.into_iter().map(MatchSubstitution::from).collect())
+    }
+
+    async fn list_effective_by_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<MatchSubstitution>, DomainError> {
+        let rows = sqlx::query_as::<_, MatchSubstitutionRow>(
+            "SELECT * FROM match_substitutions WHERE match_id = $1 \
+             AND status IN ('applied', 'applying') ORDER BY created_at ASC, id ASC",
+        )
+        .bind(match_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(MatchSubstitution::from).collect())
+    }
+
+    async fn record_attempt(
+        &self,
+        id: MatchSubstitutionId,
+        failure_reason: &str,
+    ) -> Result<i32, DomainError> {
+        let attempts: i32 = sqlx::query_scalar(
+            "UPDATE match_substitutions SET attempts = attempts + 1, failure_reason = $2, \
+             updated_at = NOW() WHERE id = $1 RETURNING attempts",
+        )
+        .bind(id.as_uuid())
+        .bind(failure_reason)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(attempts)
+    }
+
+    async fn mark_in_applied(
+        &self,
+        id: MatchSubstitutionId,
+        at: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE match_substitutions SET in_applied_at = COALESCE(in_applied_at, $2), \
+             updated_at = NOW() WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
+    }
+
+    async fn set_reservation(
+        &self,
+        id: MatchSubstitutionId,
+        reservation_id: Option<ServerReservationId>,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE match_substitutions SET reservation_id = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .bind(reservation_id.map(|r| r.as_uuid()))
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
     }
 
     async fn list_applying(&self, limit: i64) -> Result<Vec<MatchSubstitution>, DomainError> {
@@ -1609,7 +1684,9 @@ impl MatchSubstitutionRepository for PgMatchSubstitutionRepository {
     ) -> Result<(), DomainError> {
         sqlx::query(
             "UPDATE match_substitutions SET status = 'applied', applied_at = $2, \
-             updated_at = NOW() WHERE id = $1",
+             in_applied_at = CASE WHEN player_in_id IS NULL THEN NULL \
+                                  ELSE COALESCE(in_applied_at, $2) END, \
+             failure_reason = NULL, updated_at = NOW() WHERE id = $1",
         )
         .bind(id.as_uuid())
         .bind(at)
@@ -1707,6 +1784,25 @@ impl AdminServerCommandRepository for PgAdminServerCommandRepository {
         )
         .bind(server_id.as_uuid())
         .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn list_roster_commands_by_match(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<AdminServerCommand>, DomainError> {
+        let rows = sqlx::query_as::<_, AdminServerCommandRow>(
+            "SELECT c.* FROM admin_server_commands c \
+             JOIN server_reservations r ON r.id = c.reservation_id \
+             WHERE r.match_id = $1 AND c.kind = 'raw' \
+               AND (lower(c.command) LIKE 'matchzy_addplayer%' \
+                    OR lower(c.command) LIKE 'matchzy_removeplayer%') \
+             ORDER BY c.created_at ASC LIMIT 200",
+        )
+        .bind(match_id.as_uuid())
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;

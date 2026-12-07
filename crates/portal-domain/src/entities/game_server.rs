@@ -12,7 +12,8 @@ use portal_core::ids::{
     TournamentRegistrationId, UserId,
 };
 use portal_core::types::{
-    AgentGamestate, GameServerStatus, ReservationKind, ReservationStatus, SubstitutionStatus,
+    AgentGamestate, GameServerStatus, ReservationKind, ReservationStatus, SubstitutionKind,
+    SubstitutionSource, SubstitutionStatus,
 };
 use std::net::IpAddr;
 
@@ -295,14 +296,25 @@ pub struct MatchSubstitution {
     /// The side being substituted.
     pub registration_id: TournamentRegistrationId,
     pub reservation_id: Option<ServerReservationId>,
-    pub player_out_id: PlayerId,
-    /// `None` = play short-handed.
+    pub kind: SubstitutionKind,
+    pub source: SubstitutionSource,
+    /// `None` for an `add`.
+    pub player_out_id: Option<PlayerId>,
+    /// `None` for `short`/`remove`.
     pub player_in_id: Option<PlayerId>,
     pub from_game_number: i32,
     pub status: SubstitutionStatus,
     pub requested_by: UserId,
     pub approved_by: Option<UserId>,
     pub failure_reason: Option<String>,
+    /// Admin note.
+    pub reason: Option<String>,
+    /// Rule warnings shown at request time (majority rule).
+    pub warnings: Vec<String>,
+    /// Failed apply attempts so far.
+    pub attempts: i32,
+    /// When the incoming player was added on the server.
+    pub in_applied_at: Option<DateTime<Utc>>,
     pub applied_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

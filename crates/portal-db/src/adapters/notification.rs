@@ -200,8 +200,16 @@ impl NotificationRepository for PgNotificationRepository {
                    tm.participant2_registration_id, tm.participant2_name,
                    tm.participant1_score, tm.participant2_score, tm.winner_registration_id,
                    tm.status,
+                   -- The reservation that ended the series, so the confirmed
+                   -- result shares MatchFinished's dedupe key. Prefer one that
+                   -- reported series_end; never a cancelled/failed replacement.
                    (SELECT sr.id FROM server_reservations sr WHERE sr.match_id = tm.id
-                    ORDER BY sr.created_at DESC, sr.id DESC LIMIT 1) AS latest_reservation_id
+                      AND sr.status NOT IN ('cancelled', 'failed')
+                    ORDER BY EXISTS (SELECT 1 FROM server_events se
+                                     WHERE se.reservation_id = sr.id
+                                       AND se.event_type = 'series_end') DESC,
+                             sr.created_at DESC, sr.id DESC
+                    LIMIT 1) AS latest_reservation_id
             FROM tournament_matches tm
             JOIN tournaments t ON t.id = tm.tournament_id
             WHERE tm.id = $1

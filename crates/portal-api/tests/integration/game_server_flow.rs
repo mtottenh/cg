@@ -483,6 +483,89 @@ async fn test_event_pipeline_full_series() {
     );
 }
 
+/// Count stored events of one type for a reservation.
+async fn stored_events(app: &TestApp, reservation: ServerReservationId, event_type: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM server_events WHERE reservation_id = $1 AND event_type = $2",
+    )
+    .bind(reservation.as_uuid())
+    .bind(event_type)
+    .fetch_one(app.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_distinct_events_in_one_round_are_all_kept() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (tournament_id, match_id, _reg1, _reg2) =
+        create_tournament_with_matches(&app, "event-dedupe").await;
+    let game_id = get_game_id_str(&app).await;
+    seed_available_server(&state, &game_id, "Dedupe box").await;
+    match_to_pick_ban(&app, &tournament_id, &match_id).await;
+    let (reservation, token) =
+        seed_allocated_reservation(&state, &match_id, &tournament_id, &game_id).await;
+    state
+        .server_reservation_repo
+        .set_status(reservation.id, ReservationStatus::Live)
+        .await
+        .unwrap();
+    let mid = reservation.matchzy_id;
+
+    // Three different kills in the same round: all kept.
+    let kill = |victim: &str| {
+        json!({
+            "event": "player_death", "matchid": mid, "map_number": 0, "round_number": 4,
+            "round_time": 30_000, "weapon": {"name": "ak47"},
+            "player": {"steamid": victim, "name": victim, "side": "ct"},
+            "attacker": {"steamid": "7656", "name": "a", "side": "t"},
+        })
+    };
+    for victim in ["v1", "v2", "v3"] {
+        assert_eq!(
+            post_event(&app, &token, &kill(victim)).await,
+            StatusCode::OK
+        );
+    }
+    // A byte-identical replay of one of them is still a no-op.
+    assert_eq!(post_event(&app, &token, &kill("v2")).await, StatusCode::OK);
+    assert_eq!(stored_events(&app, reservation.id, "player_death").await, 3);
+
+    // Disconnects carry no map or round: two players, two rows.
+    for steamid in ["d1", "d2"] {
+        let disconnect = json!({
+            "event": "player_disconnect", "matchid": mid,
+            "player": {"steamid": steamid, "name": steamid},
+        });
+        assert_eq!(post_event(&app, &token, &disconnect).await, StatusCode::OK);
+    }
+    assert_eq!(
+        stored_events(&app, reservation.id, "player_disconnect").await,
+        2
+    );
+
+    // Lifecycle events keep one row per slot even if the payload differs.
+    let round_end = |reason: i64| {
+        json!({
+            "event": "round_end", "matchid": mid, "map_number": 0, "round_number": 4,
+            "reason": reason, "round_time": 0,
+            "winner": {"side": "3", "team": "team1"},
+            "team1": {"id": "", "name": "A", "series_score": 0, "score": 3},
+            "team2": {"id": "", "name": "B", "series_score": 0, "score": 1},
+        })
+    };
+    assert_eq!(
+        post_event(&app, &token, &round_end(8)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_event(&app, &token, &round_end(9)).await,
+        StatusCode::OK
+    );
+    assert_eq!(stored_events(&app, reservation.id, "round_end").await, 1);
+}
+
 #[tokio::test]
 async fn test_connect_info_gating() {
     let app = TestApp::new().await;

@@ -1308,7 +1308,11 @@ impl PgServerEventRepository {
 impl ServerEventRepository for PgServerEventRepository {
     async fn insert(&self, event: CreateServerEvent) -> Result<Option<ServerEvent>, DomainError> {
         // ON CONFLICT DO NOTHING against the dedupe index makes MatchZy
-        // replays no-ops without surfacing an error.
+        // replays no-ops without surfacing an error. Since migration 0109 the
+        // index keys the lifecycle types on (reservation, type, map, round)
+        // and every other type also on a hash of the payload, so all the
+        // player_death events of a round, or the disconnects of a match, are
+        // kept while an identical replay is still dropped.
         let row = sqlx::query_as::<_, ServerEventRow>(
             "INSERT INTO server_events \
                 (id, reservation_id, server_id, event_type, map_number, round_number, payload) \

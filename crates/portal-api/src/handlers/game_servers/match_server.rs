@@ -131,7 +131,9 @@ pub(super) async fn is_participant(
             return Ok(true);
         }
     }
-    Ok(false)
+    // A substitute added for this match (applied or on its way to the
+    // server) needs the connect details as much as a rostered player.
+    Ok(crate::substitution_flow::is_substitute_in(state, match_id, user.player_id).await)
 }
 
 /// Get the server reservation for a match.

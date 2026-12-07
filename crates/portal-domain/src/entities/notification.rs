@@ -35,11 +35,13 @@ pub enum NotificationKind {
     MapResult,
     /// The game server reported the end of the series. Channel only.
     MatchFinished,
+    SubstitutionAdded,
+    SubstitutionFailed,
 }
 
 impl NotificationKind {
     /// Every kind, in a stable order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::ProposalReceived,
         Self::ProposalAccepted,
         Self::ProposalRejected,
@@ -58,6 +60,8 @@ impl NotificationKind {
         Self::MatchLive,
         Self::MapResult,
         Self::MatchFinished,
+        Self::SubstitutionAdded,
+        Self::SubstitutionFailed,
     ];
 
     /// The stored and serialised name.
@@ -82,6 +86,8 @@ impl NotificationKind {
             Self::MatchLive => "match_live",
             Self::MapResult => "map_result",
             Self::MatchFinished => "match_finished",
+            Self::SubstitutionAdded => "substitution_added",
+            Self::SubstitutionFailed => "substitution_failed",
         }
     }
 

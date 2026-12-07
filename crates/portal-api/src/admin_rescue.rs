@@ -19,7 +19,9 @@ use crate::handlers::veto::resolve_match_veto_format;
 use crate::state::AppState;
 use crate::websocket::agent_manager::AgentCommand;
 use chrono::{DateTime, Duration, Utc};
-use portal_core::types::{BracketType, ReservationStatus, TournamentMatchStatus};
+use portal_core::types::{
+    BracketType, ReservationStatus, SubstitutionSource, TournamentMatchStatus,
+};
 use portal_core::{DomainError, TournamentMatchId, TournamentRegistrationId};
 use portal_db::adapters::PgMatchRescueRepository;
 use portal_domain::entities::ServerReservation;
@@ -555,7 +557,9 @@ pub struct RosterCheckPlayer {
     pub steam_id: Option<String>,
     /// Whether the player can be put in the server's whitelist.
     pub valid: bool,
-    /// `roster` or `substitution`.
+    /// `roster`, `substitution` (a captain's), `admin` (an admin's, through
+    /// the portal) or `console` (a raw `matchzy_addplayer` the portal
+    /// recorded).
     pub source: String,
     /// Why the player is not valid, when they are not.
     pub problem: Option<String>,
@@ -582,6 +586,19 @@ pub struct RosterCheckResponse {
     pub teams: Vec<RosterCheckTeam>,
     /// Problems that are not about one team (e.g. the veto has not finished).
     pub problems: Vec<String>,
+    /// Raw `matchzy_addplayer`/`matchzy_removeplayer` lines admins ran on
+    /// this match's servers. Those the portal could match to a player are
+    /// in `teams`; one for a Steam ID without a portal account is not, and
+    /// a Reload drops it.
+    pub console_roster_commands: Vec<ConsoleRosterCommandEntry>,
+}
+
+/// A raw console roster command run on the match's server.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ConsoleRosterCommandEntry {
+    pub command: String,
+    pub ok: bool,
+    pub created_at: String,
 }
 
 impl RosterCheckResponse {
@@ -616,7 +633,7 @@ async fn roster_check_team(
     match_: &TournamentMatch,
     registration_id: TournamentRegistrationId,
     fallback_name: &str,
-    substitutes: &[portal_core::ids::PlayerId],
+    substitutes: &std::collections::HashMap<portal_core::ids::PlayerId, &'static str>,
     min_players_to_ready: u32,
 ) -> Result<RosterCheckTeam, ApiError> {
     let name = state
@@ -642,12 +659,11 @@ async fn roster_check_team(
             display_name: player.display_name,
             steam_id,
             valid,
-            source: if substitutes.contains(&player_id) {
-                "substitution"
-            } else {
-                "roster"
-            }
-            .to_string(),
+            source: substitutes
+                .get(&player_id)
+                .copied()
+                .unwrap_or("roster")
+                .to_string(),
             problem,
         });
     }
@@ -695,25 +711,14 @@ async fn roster_check_for(
         .await?;
     let settings = GameServerSettings::from_tournament_settings(&tournament.settings);
     // Same resolution as `game_server_flow::build_config`.
-    let players_per_team = settings
-        .players_per_team
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=16).contains(n))
-        .or(
-            match state
-                .game_repo
-                .find_by_id(tournament.game_id.as_uuid())
-                .await
-            {
-                Ok(Some(game)) => u32::try_from(game.team_size_default).ok(),
-                _ => None,
-            },
-        )
-        .unwrap_or(5);
-    let min_players_to_ready = settings
-        .min_players_to_ready
-        .and_then(|n| u32::try_from(n).ok())
-        .map_or(players_per_team, |n| n.clamp(1, players_per_team));
+    let game_row = state
+        .game_repo
+        .find_by_id(tournament.game_id.as_uuid())
+        .await
+        .ok()
+        .flatten();
+    let (players_per_team, min_players_to_ready) =
+        game_server_flow::team_size(&settings, game_row.as_ref());
 
     let mut problems = Vec::new();
     if !state.gameserver_enabled {
@@ -727,13 +732,22 @@ async fn roster_check_for(
         }
     }
 
-    let substitutes: Vec<portal_core::ids::PlayerId> = state
+    // Who came in through a substitution, by its newest source.
+    let mut substitutes = std::collections::HashMap::new();
+    for sub in state
         .match_substitution_repo
-        .list_applied_by_match(match_.id)
+        .list_effective_by_match(match_.id)
         .await?
-        .into_iter()
-        .filter_map(|s| s.player_in_id)
-        .collect();
+    {
+        if let Some(player_in) = sub.player_in_id {
+            let source = match sub.source {
+                SubstitutionSource::Captain => "substitution",
+                SubstitutionSource::Admin => "admin",
+                SubstitutionSource::Console => "console",
+            };
+            substitutes.insert(player_in, source);
+        }
+    }
 
     let mut teams = Vec::with_capacity(2);
     for (registration_id, fallback) in [
@@ -762,6 +776,16 @@ async fn roster_check_for(
         }
     }
 
+    let console_roster_commands =
+        crate::substitution_flow::console_roster_commands(state, match_.id)
+            .await
+            .into_iter()
+            .map(|c| ConsoleRosterCommandEntry {
+                command: c.command,
+                ok: c.ok,
+                created_at: c.created_at.to_rfc3339(),
+            })
+            .collect();
     let ok = problems.is_empty() && teams.iter().all(|t| t.problems.is_empty());
     Ok(RosterCheckResponse {
         ok,
@@ -769,6 +793,7 @@ async fn roster_check_for(
         min_players_to_ready,
         teams,
         problems,
+        console_roster_commands,
     })
 }
 

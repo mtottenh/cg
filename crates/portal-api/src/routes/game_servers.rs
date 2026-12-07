@@ -186,6 +186,10 @@ pub fn match_server_routes() -> Router<AppState> {
             get(substitutions::substitution_options),
         )
         .route(
+            "/{match_id}/substitutions/candidates",
+            get(substitutions::substitution_candidates),
+        )
+        .route(
             "/{match_id}/substitutions/{substitution_id}",
             axum::routing::delete(substitutions::cancel_substitution),
         )

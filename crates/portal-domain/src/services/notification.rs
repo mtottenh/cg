@@ -132,6 +132,24 @@ pub enum NotificationEvent {
         participant1_score: i32,
         participant2_score: i32,
     },
+    /// A side added (or swapped in) a substitute for this match. Goes to
+    /// the opponent.
+    SubstitutionAdded {
+        match_id: TournamentMatchId,
+        substitution_id: uuid::Uuid,
+        registration_id: TournamentRegistrationId,
+        player_name: String,
+        by_admin: bool,
+    },
+    /// A substitution could not be applied on the game server. Goes to the
+    /// side that asked for it.
+    SubstitutionFailed {
+        match_id: TournamentMatchId,
+        substitution_id: uuid::Uuid,
+        registration_id: TournamentRegistrationId,
+        player_name: String,
+        reason: String,
+    },
 }
 
 impl NotificationEvent {
@@ -156,7 +174,9 @@ impl NotificationEvent {
             | Self::MatchLive { match_id, .. }
             | Self::MapResult { match_id, .. }
             | Self::MatchFinished { match_id, .. }
-            | Self::MatchReset { match_id } => *match_id,
+            | Self::MatchReset { match_id }
+            | Self::SubstitutionAdded { match_id, .. }
+            | Self::SubstitutionFailed { match_id, .. } => *match_id,
         }
     }
 }
@@ -908,6 +928,50 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 audience: Audience::Roster,
             }
         }
+        NotificationEvent::SubstitutionAdded {
+            substitution_id,
+            registration_id,
+            player_name,
+            by_admin,
+            ..
+        } => Draft {
+            kind: NotificationKind::SubstitutionAdded,
+            title: "Substitute added".to_string(),
+            body: if *by_admin {
+                format!(
+                    "An organiser added {player_name} to {} as a substitute for {fixture} \
+                     (round {round}).",
+                    ctx.name_of(*registration_id)
+                )
+            } else {
+                format!(
+                    "{} added {player_name} as a substitute for {fixture} (round {round}).",
+                    ctx.name_of(*registration_id)
+                )
+            },
+            dedupe_key: format!("sub_added:{substitution_id}"),
+            channel_key: None,
+            recipients: vec![ctx.opponent_of(*registration_id)?],
+            audience: Audience::Schedulers,
+        },
+        NotificationEvent::SubstitutionFailed {
+            substitution_id,
+            registration_id,
+            player_name,
+            reason,
+            ..
+        } => Draft {
+            kind: NotificationKind::SubstitutionFailed,
+            title: "Substitution failed".to_string(),
+            body: format!(
+                "The game server did not take the substitution of {player_name} for {fixture} \
+                 (round {round}): {reason}. Ask an organiser to add them."
+            ),
+            dedupe_key: format!("sub_failed:{substitution_id}"),
+            channel_key: None,
+            recipients: vec![*registration_id],
+            audience: Audience::Schedulers,
+        },
     };
     if d.recipients.is_empty() {
         return None;

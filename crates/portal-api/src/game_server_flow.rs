@@ -1094,7 +1094,14 @@ async fn process_event(
             // MatchZy has finished a restore (rosters included): put the
             // substitutions the backup predates back.
             if let Some(server_id) = reservation.server_id {
-                crate::substitution_flow::on_backup_loaded(state, reservation, server_id).await;
+                crate::substitution_flow::on_backup_loaded(
+                    state,
+                    reservation,
+                    server_id,
+                    event.map_number,
+                    event.round_number,
+                )
+                .await;
             }
         }
         "round_end" => {
@@ -1805,6 +1812,7 @@ pub async fn run_reservation_pass(state: &AppState) -> ReservationPassSummary {
     //     waiting for its round end): retry, give up after a bounded number
     //     of attempts, and settle rows whose reservation has ended.
     summary.errors += crate::substitution_flow::sweep_applying(state).await;
+    summary.errors += crate::substitution_flow::sweep_substitution_reapplies(state).await;
 
     // 4. Unprocessed events (a processing failure left them queued, §6.4):
     //    one retry, then park with the recorded error.
@@ -2269,6 +2277,8 @@ pub async fn restore_backup(
             state,
             &reservation,
             backup.payload.get("storage_key").and_then(|k| k.as_str()),
+            backup.map_number,
+            backup.round_number,
         )
         .await;
         Ok((filename, note))

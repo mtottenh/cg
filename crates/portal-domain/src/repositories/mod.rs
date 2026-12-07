@@ -73,9 +73,9 @@ pub use game_server::{
     AdminServerCommandRepository, AgentCertRepository, CreateAdminServerCommand,
     CreateAgentCertificate, CreateGameServer, CreateMatchSubstitution, CreateServerBooking,
     CreateServerEvent, CreateServerReservation, GameServerRepository, HeartbeatStatus,
-    MatchSubstitutionRepository, RecordHeartbeat, ServerBookingRepository, ServerEventRepository,
-    ServerReservationRepository, SubstitutionReapply, UpdateGameServer,
-    substitution_status_sources,
+    MatchSubstitutionRepository, RecordHeartbeat, ScheduleSubstitutionReapply,
+    ServerBookingRepository, ServerEventRepository, ServerReservationRepository,
+    SubstitutionReapply, UpdateGameServer, substitution_status_sources,
 };
 pub use game_server_update::{CreateUpdateJob, GameServerUpdateRepository};
 pub use league::{

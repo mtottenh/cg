@@ -1871,3 +1871,243 @@ async fn test_console_remove_completes_an_awaiting_short() {
     assert_eq!(ready.len(), 1, "{ready:?}");
     agent.close().await;
 }
+
+/// A second restore supersedes the first: the first's late `backup_loaded`
+/// (another round) is ignored, and only the second's runs the re-apply,
+/// against the second backup's rosters. A player rostered after the config
+/// was built is not added by it.
+#[tokio::test]
+async fn test_second_restore_supersedes_the_first() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Twice box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, "Twice box", ReservationStatus::Live).await;
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Rostered after the config was built: never on the server.
+    let late = new_user(&app, "late_joiner").await;
+    link_steam(&app, late.player_id, &steam_for(77)).await;
+    LeagueTeamMemberBuilder::new()
+        .team_season_id(s.fx.team_a.team_season_id)
+        .player_id(late.player_id)
+        .player()
+        .build_persisted(app.pool())
+        .await;
+
+    let mid = reservation.matchzy_id;
+    let restore = async |before_round: i64| {
+        let response = app
+            .post_json(
+                &format!("/v1/matches/{}/server/restore", s.match_id),
+                &json!({ "before_round": before_round }),
+            )
+            .await;
+        response.assert_status(StatusCode::OK);
+    };
+    let loaded = |round: i64| {
+        json!({"event": "backup_loaded", "matchid": mid, "map_number": 0,
+               "round_number": round, "filename": "0b9e.json"})
+    };
+    // Round 3's backup predates the sub; round 5's already has them.
+    upload_backup(
+        &app,
+        mid,
+        3,
+        &[&steam_for(1), &steam_for(2)],
+        &[&steam_for(3), &steam_for(4)],
+    )
+    .await;
+    upload_backup(
+        &app,
+        mid,
+        5,
+        &[&steam_for(1), &steam_for(2), &s.sub_steam],
+        &[&steam_for(3), &steam_for(4)],
+    )
+    .await;
+    agent.clear();
+    restore(5).await;
+    restore(3).await;
+
+    // Round 5's late backup_loaded belongs to the superseded restore.
+    assert_eq!(
+        post_event(&app, EVENT_TOKEN, &loaded(5)).await,
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(agent.commands("roster_edit").is_empty());
+    let status = reapply_status(&app, &s).await;
+    assert!(status["loaded_at"].is_null(), "{status}");
+
+    // Round 3's: the re-apply runs against round 3's rosters, and the late
+    // roster addition stays off the server.
+    assert_eq!(
+        post_event(&app, EVENT_TOKEN, &loaded(3)).await,
+        StatusCode::OK
+    );
+    let edits = agent.wait_for_commands("roster_edit", 1).await;
+    let adds = edits[0]["args"]["add"].as_array().unwrap();
+    assert_eq!(adds.len(), 1, "{edits:?}");
+    assert_eq!(adds[0]["steamid64"], s.sub_steam);
+    assert!(reapply_status(&app, &s).await["pending_since"].is_null());
+    agent.close().await;
+}
+
+/// An attempt for a superseded restore cannot settle (or clear) the newer
+/// restore's re-apply.
+#[tokio::test]
+async fn test_superseded_attempt_cannot_settle_the_newer_restore() {
+    use portal_domain::repositories::ScheduleSubstitutionReapply;
+    let (app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let _ = &app;
+    let match_id: TournamentMatchId = s.match_id.parse().unwrap();
+    let reservation = state
+        .server_reservation_repo
+        .create_pending(CreateServerReservation {
+            id: ServerReservationId::new(),
+            match_id,
+            kind: portal_core::types::ReservationKind::Match,
+            connect_password: "pw".into(),
+            gotv_password: None,
+            config_token_hash: hash_token("c"),
+            event_token_hash: hash_token("e"),
+            config_token_expires_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let repo = &state.server_reservation_repo;
+    let schedule = |generation, round| ScheduleSubstitutionReapply {
+        generation,
+        backup_key: None,
+        map_number: Some(0),
+        round_number: Some(round),
+        note: "waiting",
+    };
+    let first = Uuid::now_v7();
+    repo.schedule_substitutions_reapply(reservation.id, schedule(first, 3))
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.mark_substitutions_reapply_loaded(reservation.id, Some(0), Some(3))
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    let claimed = repo
+        .claim_substitutions_reapply(reservation.id)
+        .await
+        .unwrap()
+        .expect("claimed");
+    assert_eq!(claimed.generation, Some(first));
+
+    // A second restore while the first attempt is in flight.
+    let second = Uuid::now_v7();
+    repo.schedule_substitutions_reapply(reservation.id, schedule(second, 5))
+        .await
+        .unwrap();
+    assert!(
+        !repo
+            .settle_substitutions_reapply(reservation.id, first, "done", true, false)
+            .await
+            .unwrap()
+    );
+    let state_now = repo
+        .substitutions_reapply(reservation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state_now.generation, Some(second));
+    assert!(state_now.since.is_some() && state_now.loaded_at.is_none());
+    // The first's backup_loaded does not match; the second's does.
+    assert_eq!(
+        repo.mark_substitutions_reapply_loaded(reservation.id, Some(0), Some(3))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        repo.mark_substitutions_reapply_loaded(reservation.id, Some(0), Some(5))
+            .await
+            .unwrap(),
+        Some(second)
+    );
+}
+
+/// A restore that never loads (no rounds are played, so no round end ever
+/// checks) is given up by the lifecycle sweep, and both views show it.
+#[tokio::test]
+async fn test_sweep_gives_up_a_restore_that_never_loads() {
+    let (mut app, state) = TestApp::new_with_gameserver_and_state().await;
+    let s = setup(&app, &state, json!({})).await;
+    let server_id = create_server(&app, "Warmup box").await;
+    let agent = connect_agent(&mut app, &server_id, ok_script()).await;
+    let reservation = reserve(&state, &s, "Warmup box", ReservationStatus::Live).await;
+    let (status, body) = add_sub(
+        &app,
+        &s.match_id,
+        json!({ "player_in_id": s.sub.player_id }),
+        &s.fx.team_a.captain.token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    upload_backup(
+        &app,
+        reservation.matchzy_id,
+        3,
+        &[&steam_for(1), &steam_for(2)],
+        &[&steam_for(3), &steam_for(4)],
+    )
+    .await;
+    let response = app
+        .post_json(
+            &format!("/v1/matches/{}/server/restore", s.match_id),
+            &json!({}),
+        )
+        .await;
+    response.assert_status(StatusCode::OK);
+    substitution_flow::sweep_substitution_reapplies(&state).await;
+    assert!(
+        reapply_status(&app, &s).await["gave_up_at"].is_null(),
+        "not overdue yet"
+    );
+
+    sqlx::query(
+        "UPDATE server_reservations SET substitutions_reapply_since = NOW() - INTERVAL '31 minutes' \
+         WHERE id = $1",
+    )
+    .bind(reservation.id.as_uuid())
+    .execute(app.pool())
+    .await
+    .unwrap();
+    substitution_flow::sweep_substitution_reapplies(&state).await;
+    let status = reapply_status(&app, &s).await;
+    assert!(status["gave_up_at"].is_string(), "{status}");
+    assert!(status["pending_since"].is_null(), "{status}");
+    assert!(
+        status["note"].as_str().unwrap().contains("never reported"),
+        "{status}"
+    );
+    let diagnostics: Value = app
+        .get_auth(&format!(
+            "/v1/admin/tournaments/{}/matches/{}/diagnostics",
+            s.fx.tournament_id, s.match_id
+        ))
+        .await
+        .json();
+    assert!(
+        diagnostics
+            .to_string()
+            .contains("substitutions_reapply_failed"),
+        "{diagnostics}"
+    );
+    assert!(agent.commands("roster_edit").len() <= 1);
+    agent.close().await;
+}

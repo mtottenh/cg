@@ -26,8 +26,8 @@ use portal_core::types::{
 use portal_domain::entities::{MatchSubstitution, ServerReservation, TournamentMatch};
 use portal_domain::repositories::{
     AdminServerCommandRepository as _, CreateMatchSubstitution, LeagueTeamMemberRepository as _,
-    MatchSubstitutionRepository as _, ServerReservationRepository as _,
-    TournamentMatchGameRepository as _,
+    MatchSubstitutionRepository as _, ScheduleSubstitutionReapply,
+    ServerReservationRepository as _, TournamentMatchGameRepository as _,
 };
 use portal_domain::services::NotificationEvent;
 use portal_domain::services::tournament::VetoAuthorizationRole;
@@ -1771,12 +1771,23 @@ const REAPPLY_WINDOW_MINUTES: i64 = 30;
 ///
 /// `backup_key` is the stored backup being restored: its rosters are what
 /// MatchZy will have, so the re-apply sends exactly the difference.
+/// `map_number`/`round_number` are the backup's: MatchZy's `backup_loaded`
+/// carries the same two (`MatchZyBackupRestoredEvent`, `Events.cs` /
+/// `SendBackupRestoredEvents`, `LiveEvents.cs`: `map_number` is the
+/// restored config's current map, `round_number` the backup's `round`). Its
+/// `filename` is the GUID name `LoadBackupFromURL` saved the download
+/// under, so it cannot be matched. Each schedule is a new generation: a
+/// `backup_loaded` for another map/round (a superseded restore) is ignored,
+/// and a superseded attempt cannot settle this one. Two restores of the
+/// same round cannot be told apart, but they restore the same rosters.
 ///
 /// Returns a note for the admin, `None` when no substitution is affected.
 pub async fn schedule_reapply_after_restore(
     state: &AppState,
     reservation: &ServerReservation,
     backup_key: Option<&str>,
+    map_number: Option<i32>,
+    round_number: Option<i32>,
 ) -> Option<String> {
     let subs = state
         .match_substitution_repo
@@ -1790,7 +1801,16 @@ pub async fn schedule_reapply_after_restore(
                 predates are then put back. The roster check shows the outcome.";
     if let Err(e) = state
         .server_reservation_repo
-        .schedule_substitutions_reapply(reservation.id, backup_key, note)
+        .schedule_substitutions_reapply(
+            reservation.id,
+            ScheduleSubstitutionReapply {
+                generation: uuid::Uuid::now_v7(),
+                backup_key,
+                map_number,
+                round_number,
+                note,
+            },
+        )
         .await
     {
         tracing::error!(reservation_id = %reservation.id, error = %e,
@@ -1828,14 +1848,20 @@ pub async fn on_backup_loaded(
     state: &AppState,
     reservation: &ServerReservation,
     server_id: portal_core::ids::GameServerId,
+    map_number: Option<i32>,
+    round_number: Option<i32>,
 ) -> ReapplyOutcome {
     match state
         .server_reservation_repo
-        .mark_substitutions_reapply_loaded(reservation.id)
+        .mark_substitutions_reapply_loaded(reservation.id, map_number, round_number)
         .await
     {
-        Ok(true) => reapply_if_due(state, reservation, server_id).await,
-        Ok(false) => ReapplyOutcome::NotDue,
+        Ok(Some(_)) => reapply_if_due(state, reservation, server_id).await,
+        Ok(None) => {
+            tracing::info!(reservation_id = %reservation.id, ?map_number, ?round_number,
+                "backup_loaded for no outstanding restore (superseded, or none); ignored");
+            ReapplyOutcome::NotDue
+        }
         Err(e) => {
             tracing::warn!(reservation_id = %reservation.id, error = %e,
                 "could not record backup_loaded for the substitution re-apply");
@@ -1844,7 +1870,7 @@ pub async fn on_backup_loaded(
     }
 }
 
-/// Retry an outstanding re-apply (round ends). Only one whose restore
+/// Retry an outstanding re-apply (round ends, the lifecycle sweep). Only one whose restore
 /// MatchZy has reported loaded is attempted; one that never loads is given
 /// up after [`REAPPLY_WINDOW_MINUTES`].
 pub async fn reapply_if_due(
@@ -1866,10 +1892,11 @@ pub async fn reapply_if_due(
         Utc::now() - since > chrono::Duration::minutes(REAPPLY_WINDOW_MINUTES)
     });
     if pending.loaded_at.is_none() {
-        if expired {
+        if expired && let Some(generation) = pending.generation {
             return give_up(
                 state,
                 reservation,
+                generation,
                 "MatchZy never reported the restore loaded".into(),
             )
             .await;
@@ -1885,6 +1912,9 @@ pub async fn reapply_if_due(
             return ReapplyOutcome::NotDue;
         }
     };
+    let Some(generation) = claimed.generation else {
+        return ReapplyOutcome::NotDue;
+    };
     let outcome = match reapply_now(state, reservation, server_id, claimed.backup_key.as_deref())
         .await
     {
@@ -1892,7 +1922,7 @@ pub async fn reapply_if_due(
             tracing::info!(reservation_id = %reservation.id, match_id = %reservation.match_id,
                 %note, "re-applied the substitutions after a backup restore");
             if let Err(e) = repo
-                .settle_substitutions_reapply(reservation.id, &note, true, false)
+                .settle_substitutions_reapply(reservation.id, generation, &note, true, false)
                 .await
             {
                 tracing::error!(reservation_id = %reservation.id, error = %e,
@@ -1900,13 +1930,13 @@ pub async fn reapply_if_due(
             }
             ReapplyOutcome::Done(note)
         }
-        Err(problem) if expired => give_up(state, reservation, problem).await,
+        Err(problem) if expired => give_up(state, reservation, generation, problem).await,
         Err(problem) => {
             tracing::warn!(reservation_id = %reservation.id, match_id = %reservation.match_id,
                 %problem, "substitution re-apply after a restore not confirmed; retried at the next round end");
             let note = format!("Not put back yet ({problem}); retried at the next round end.");
             if let Err(e) = repo
-                .settle_substitutions_reapply(reservation.id, &note, false, false)
+                .settle_substitutions_reapply(reservation.id, generation, &note, false, false)
                 .await
             {
                 tracing::error!(reservation_id = %reservation.id, error = %e,
@@ -1919,10 +1949,53 @@ pub async fn reapply_if_due(
     outcome
 }
 
+/// Lifecycle sweep for re-applies past [`REAPPLY_WINDOW_MINUTES`].
+///
+/// One whose restore never loaded is given up (a match stuck in warmup
+/// plays no rounds, so round ends never check); a loaded one is retried
+/// once more before giving up.
+pub async fn sweep_substitution_reapplies(state: &AppState) -> u32 {
+    let cutoff = Utc::now() - chrono::Duration::minutes(REAPPLY_WINDOW_MINUTES);
+    let ids = match state
+        .server_reservation_repo
+        .list_overdue_substitutions_reapply(cutoff)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list overdue substitution re-applies");
+            return 1;
+        }
+    };
+    for id in ids {
+        let Ok(Some(reservation)) = state.server_reservation_repo.find_by_id(id).await else {
+            continue;
+        };
+        if let Some(server_id) = reservation.server_id {
+            reapply_if_due(state, &reservation, server_id).await;
+        } else if let Ok(Some(pending)) = state
+            .server_reservation_repo
+            .substitutions_reapply(reservation.id)
+            .await
+            && let Some(generation) = pending.generation
+        {
+            give_up(
+                state,
+                &reservation,
+                generation,
+                "the reservation lost its server".into(),
+            )
+            .await;
+        }
+    }
+    0
+}
+
 /// Abandon a re-apply: record it for the admin views and tell both sides.
 async fn give_up(
     state: &AppState,
     reservation: &ServerReservation,
+    generation: uuid::Uuid,
     problem: String,
 ) -> ReapplyOutcome {
     let note = format!(
@@ -1931,13 +2004,18 @@ async fn give_up(
     );
     tracing::error!(reservation_id = %reservation.id, match_id = %reservation.match_id,
         %problem, "gave up re-applying substitutions after a restore — admin attention needed");
-    if let Err(e) = state
+    match state
         .server_reservation_repo
-        .settle_substitutions_reapply(reservation.id, &note, true, true)
+        .settle_substitutions_reapply(reservation.id, generation, &note, true, true)
         .await
     {
-        tracing::error!(reservation_id = %reservation.id, error = %e,
-            "could not record the abandoned substitution re-apply");
+        Ok(true) => {}
+        // A later restore superseded this one: it has its own re-apply.
+        Ok(false) => return ReapplyOutcome::NotDue,
+        Err(e) => {
+            tracing::error!(reservation_id = %reservation.id, error = %e,
+                "could not record the abandoned substitution re-apply");
+        }
     }
     // One notice per side that has a substitution on the server.
     if let Ok(subs) = state
@@ -2075,7 +2153,11 @@ pub fn reapply_diff(
     diff
 }
 
-/// One roster edit sending the [`reapply_diff`]. `Ok(note)` once MatchZy
+/// One roster edit sending the [`reapply_diff`].
+///
+/// The wanted lineups are the server's: the players in the reservation's
+/// loaded config, changed by the substitutions that reached the server.
+/// A player rostered since the config was built is left out. `Ok(note)` once MatchZy
 /// confirmed every line (removals: confirmed or "not found"; adds:
 /// confirmed); `Err` with the reason otherwise.
 async fn reapply_now(
@@ -2141,6 +2223,20 @@ async fn reapply_now(
             && !taken_out.contains(&steam64)
         {
             taken_out.push(steam64);
+        }
+    }
+    // Only players the server was ever given: the loaded config's lists
+    // plus the substitutes. Someone rostered after the config was built is
+    // not on the server, and a restore must not add them.
+    if let Some(config) = reservation.match_config.as_ref() {
+        for (i, team) in ["team1", "team2"].into_iter().enumerate() {
+            let loaded: HashSet<String> = config
+                .get(team)
+                .and_then(|t| t.get("players"))
+                .and_then(|p| p.as_object())
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            wanted[i].retain(|steam| loaded.contains(steam) || substitutes.contains(steam));
         }
     }
     let backup = match backup_key {

@@ -22,8 +22,9 @@ use portal_domain::repositories::{
     AdminServerCommandRepository, AgentCertRepository, CreateAdminServerCommand,
     CreateAgentCertificate, CreateGameServer, CreateMatchSubstitution, CreateServerBooking,
     CreateServerEvent, CreateServerReservation, GameServerRepository, MatchSubstitutionRepository,
-    RecordHeartbeat, ServerBookingRepository, ServerEventRepository, ServerReservationRepository,
-    SubstitutionReapply, UpdateGameServer, substitution_status_sources,
+    RecordHeartbeat, ScheduleSubstitutionReapply, ServerBookingRepository, ServerEventRepository,
+    ServerReservationRepository, SubstitutionReapply, UpdateGameServer,
+    substitution_status_sources,
 };
 
 /// Explicit column list: `ip_address` must go through `host()` to come back
@@ -645,6 +646,7 @@ impl PgServerReservationRepository {
 
 #[derive(sqlx::FromRow)]
 struct ReapplyRow {
+    substitutions_reapply_generation: Option<uuid::Uuid>,
     substitutions_reapply_since: Option<DateTime<Utc>>,
     substitutions_reapply_backup_key: Option<String>,
     substitutions_reapply_loaded_at: Option<DateTime<Utc>>,
@@ -655,6 +657,7 @@ struct ReapplyRow {
 impl From<ReapplyRow> for SubstitutionReapply {
     fn from(r: ReapplyRow) -> Self {
         Self {
+            generation: r.substitutions_reapply_generation,
             since: r.substitutions_reapply_since,
             backup_key: r.substitutions_reapply_backup_key,
             loaded_at: r.substitutions_reapply_loaded_at,
@@ -1248,21 +1251,26 @@ impl ServerReservationRepository for PgServerReservationRepository {
     async fn schedule_substitutions_reapply(
         &self,
         id: ServerReservationId,
-        backup_key: Option<&str>,
-        note: &str,
+        schedule: ScheduleSubstitutionReapply<'_>,
     ) -> Result<(), DomainError> {
         sqlx::query(
-            "UPDATE server_reservations SET substitutions_reapply_since = NOW(), \
-                 substitutions_reapply_backup_key = $2, \
+            "UPDATE server_reservations SET substitutions_reapply_generation = $2, \
+                 substitutions_reapply_since = NOW(), \
+                 substitutions_reapply_backup_key = $3, \
+                 substitutions_reapply_map_number = $4, \
+                 substitutions_reapply_round_number = $5, \
                  substitutions_reapply_loaded_at = NULL, \
                  substitutions_reapply_claimed_at = NULL, \
-                 substitutions_reapply_note = $3, \
+                 substitutions_reapply_note = $6, \
                  substitutions_reapply_gave_up_at = NULL \
              WHERE id = $1",
         )
         .bind(id.as_uuid())
-        .bind(backup_key)
-        .bind(note)
+        .bind(schedule.generation)
+        .bind(schedule.backup_key)
+        .bind(schedule.map_number)
+        .bind(schedule.round_number)
+        .bind(schedule.note)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
@@ -1272,16 +1280,24 @@ impl ServerReservationRepository for PgServerReservationRepository {
     async fn mark_substitutions_reapply_loaded(
         &self,
         id: ServerReservationId,
-    ) -> Result<bool, DomainError> {
-        let done = sqlx::query(
+        map_number: Option<i32>,
+        round_number: Option<i32>,
+    ) -> Result<Option<uuid::Uuid>, DomainError> {
+        sqlx::query_scalar::<_, uuid::Uuid>(
             "UPDATE server_reservations SET substitutions_reapply_loaded_at = NOW() \
-             WHERE id = $1 AND substitutions_reapply_since IS NOT NULL",
+             WHERE id = $1 AND substitutions_reapply_since IS NOT NULL \
+               AND (substitutions_reapply_map_number IS NULL \
+                    OR substitutions_reapply_map_number IS NOT DISTINCT FROM $2) \
+               AND (substitutions_reapply_round_number IS NULL \
+                    OR substitutions_reapply_round_number IS NOT DISTINCT FROM $3) \
+             RETURNING substitutions_reapply_generation",
         )
         .bind(id.as_uuid())
-        .execute(&self.pool)
+        .bind(map_number)
+        .bind(round_number)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(internal)?;
-        Ok(done.rows_affected() > 0)
+        .map_err(internal)
     }
 
     async fn claim_substitutions_reapply(
@@ -1294,7 +1310,7 @@ impl ServerReservationRepository for PgServerReservationRepository {
                AND substitutions_reapply_loaded_at IS NOT NULL \
                AND (substitutions_reapply_claimed_at IS NULL \
                     OR substitutions_reapply_claimed_at < NOW() - INTERVAL '2 minutes') \
-             RETURNING substitutions_reapply_since, substitutions_reapply_backup_key, \
+             RETURNING substitutions_reapply_generation, substitutions_reapply_since, substitutions_reapply_backup_key, \
                  substitutions_reapply_loaded_at, substitutions_reapply_note, \
                  substitutions_reapply_gave_up_at",
         )
@@ -1308,30 +1324,32 @@ impl ServerReservationRepository for PgServerReservationRepository {
     async fn settle_substitutions_reapply(
         &self,
         id: ServerReservationId,
+        generation: uuid::Uuid,
         note: &str,
         finished: bool,
         gave_up: bool,
-    ) -> Result<(), DomainError> {
-        sqlx::query(
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
             "UPDATE server_reservations SET substitutions_reapply_claimed_at = NULL, \
-                 substitutions_reapply_note = $2, \
-                 substitutions_reapply_since = CASE WHEN $3 THEN NULL \
+                 substitutions_reapply_note = $3, \
+                 substitutions_reapply_since = CASE WHEN $4 THEN NULL \
                      ELSE substitutions_reapply_since END, \
-                 substitutions_reapply_backup_key = CASE WHEN $3 THEN NULL \
+                 substitutions_reapply_backup_key = CASE WHEN $4 THEN NULL \
                      ELSE substitutions_reapply_backup_key END, \
-                 substitutions_reapply_loaded_at = CASE WHEN $3 THEN NULL \
+                 substitutions_reapply_loaded_at = CASE WHEN $4 THEN NULL \
                      ELSE substitutions_reapply_loaded_at END, \
-                 substitutions_reapply_gave_up_at = CASE WHEN $4 THEN NOW() ELSE NULL END \
-             WHERE id = $1",
+                 substitutions_reapply_gave_up_at = CASE WHEN $5 THEN NOW() ELSE NULL END \
+             WHERE id = $1 AND substitutions_reapply_generation = $2",
         )
         .bind(id.as_uuid())
+        .bind(generation)
         .bind(note)
         .bind(finished)
         .bind(gave_up)
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     async fn substitutions_reapply(
@@ -1339,7 +1357,7 @@ impl ServerReservationRepository for PgServerReservationRepository {
         id: ServerReservationId,
     ) -> Result<Option<SubstitutionReapply>, DomainError> {
         let row = sqlx::query_as::<_, ReapplyRow>(
-            "SELECT substitutions_reapply_since, substitutions_reapply_backup_key, \
+            "SELECT substitutions_reapply_generation, substitutions_reapply_since, substitutions_reapply_backup_key, \
                  substitutions_reapply_loaded_at, substitutions_reapply_note, \
                  substitutions_reapply_gave_up_at \
              FROM server_reservations WHERE id = $1 \
@@ -1351,6 +1369,26 @@ impl ServerReservationRepository for PgServerReservationRepository {
         .await
         .map_err(internal)?;
         Ok(row.map(Into::into))
+    }
+
+    async fn list_overdue_substitutions_reapply(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<ServerReservationId>, DomainError> {
+        let ids = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM server_reservations \
+             WHERE substitutions_reapply_since IS NOT NULL \
+               AND substitutions_reapply_since < $1 \
+             LIMIT 100",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(ids
+            .into_iter()
+            .map(ServerReservationId::from_uuid)
+            .collect())
     }
 
     async fn list_pending(&self, limit: i64) -> Result<Vec<ServerReservation>, DomainError> {

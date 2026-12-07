@@ -92,6 +92,35 @@ impl SendOutcome {
     }
 }
 
+/// Shortest wait after a 429 that did not come from Discord's API (no JSON
+/// `retry_after`): typically a Cloudflare block of the whole IP, which lasts
+/// far longer than a bucket reset. Treated as global.
+pub const MIN_BODILESS_429_WAIT: StdDuration = StdDuration::from_secs(60);
+/// Shortest wait after a global 429.
+pub const MIN_GLOBAL_429_WAIT: StdDuration = StdDuration::from_secs(1);
+
+/// How long to wait after a 429, and whether it holds everything.
+fn rate_limit_wait(
+    body_retry_after: Option<f64>,
+    body_global: Option<bool>,
+    header_retry_after: Option<f64>,
+    headers: &RateLimitHeaders,
+) -> (Duration, bool) {
+    let floor = |d: Duration, min: StdDuration| d.max(Duration::from_std(min).unwrap_or_default());
+    let Some(secs) = body_retry_after else {
+        // Not Discord's API answering: hold everything, for a while.
+        let hinted = seconds(header_retry_after.or(headers.reset_after).unwrap_or(0.0));
+        return (floor(hinted, MIN_BODILESS_429_WAIT), true);
+    };
+    let global = headers.global || body_global.unwrap_or(false);
+    let wait = seconds(secs);
+    if global {
+        (floor(wait, MIN_GLOBAL_429_WAIT), true)
+    } else {
+        (wait, false)
+    }
+}
+
 /// Posts messages to Discord webhooks, minding the rate limits.
 #[derive(Debug)]
 pub struct WebhookClient {
@@ -205,17 +234,12 @@ impl WebhookClient {
             },
             429 => {
                 let field = |k: &str| json.as_ref().and_then(|v| v.get(k));
-                let retry_after = seconds(
-                    field("retry_after")
-                        .and_then(serde_json::Value::as_f64)
-                        .or(retry_after_header)
-                        .or(headers.reset_after)
-                        .unwrap_or(1.0),
+                let (retry_after, global) = rate_limit_wait(
+                    field("retry_after").and_then(serde_json::Value::as_f64),
+                    field("global").and_then(serde_json::Value::as_bool),
+                    retry_after_header,
+                    &headers,
                 );
-                let global = headers.global
-                    || field("global")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
                 self.limiter.observe_429(route, retry_after, global, now);
                 SendOutcome::RateLimited {
                     retry_after,
@@ -237,7 +261,8 @@ impl WebhookClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{SendOutcome, route_key};
+    use super::{RateLimitHeaders, SendOutcome, rate_limit_wait, route_key};
+    use chrono::Duration;
 
     #[test]
     fn route_key_ignores_host_and_query() {
@@ -248,6 +273,29 @@ mod tests {
         );
         assert_eq!(a, route_key("http://127.0.0.1:9/api/webhooks/1/tok"));
         assert_ne!(a, route_key("https://discord.com/api/webhooks/2/tok"));
+    }
+
+    #[test]
+    fn a_bodiless_429_waits_at_least_a_minute_and_holds_everything() {
+        let none = RateLimitHeaders::default();
+        assert_eq!(
+            rate_limit_wait(None, None, None, &none),
+            (Duration::seconds(60), true)
+        );
+        assert_eq!(
+            rate_limit_wait(None, None, Some(300.0), &none),
+            (Duration::seconds(300), true)
+        );
+        // Discord's own answer is trusted for a route limit…
+        assert_eq!(
+            rate_limit_wait(Some(0.25), Some(false), None, &none),
+            (Duration::milliseconds(250), false)
+        );
+        // …but a global one waits at least a second.
+        assert_eq!(
+            rate_limit_wait(Some(0.1), Some(true), None, &none),
+            (Duration::seconds(1), true)
+        );
     }
 
     #[test]

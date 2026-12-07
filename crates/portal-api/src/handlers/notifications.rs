@@ -135,6 +135,9 @@ pub enum DiscordDeliveryState {
     NotConfigured,
     /// A webhook is stored but posting is switched off.
     Off,
+    /// Discord keeps answering 429 (`consecutive_rate_limits` in a row);
+    /// the channel is backing off for minutes at a time.
+    RateLimited,
     /// The most recent send failed (`last_error`); it is being retried.
     Failing,
     /// Configured and on, nothing sent yet.
@@ -170,6 +173,8 @@ pub struct DiscordDeliveryHealth {
     pub last_error: Option<String>,
     /// Posts waiting to be sent (queued, retrying or held by a rate limit).
     pub pending_count: i64,
+    /// 429s in a row from this webhook (0 after any success).
+    pub consecutive_rate_limits: i32,
 }
 
 impl NotificationSettingsResponse {
@@ -191,6 +196,11 @@ impl NotificationSettingsResponse {
             DiscordDeliveryState::NotConfigured
         } else if !enabled {
             DiscordDeliveryState::Off
+        } else if s.is_some_and(|s| {
+            s.consecutive_rate_limits
+                >= portal_domain::entities::notification::RATE_LIMIT_BREAKER_THRESHOLD
+        }) {
+            DiscordDeliveryState::RateLimited
         } else {
             match (last_delivered_at, last_failed_at) {
                 (_, Some(f)) if last_delivered_at.is_none_or(|d| f > d) => {
@@ -218,6 +228,7 @@ impl NotificationSettingsResponse {
                 last_failed_at,
                 last_error: s.and_then(|s| s.last_error.clone()),
                 pending_count,
+                consecutive_rate_limits: s.map_or(0, |s| s.consecutive_rate_limits),
             },
         }
     }

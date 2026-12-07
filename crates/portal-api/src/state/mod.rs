@@ -545,14 +545,13 @@ impl AppState {
         // Create action item repository
         let action_item_repo = ActionItemRepository::new(db_pool.clone());
         // PORTAL_SECRETS_KEY encrypts webhook URLs at rest. Unset (dev,
-        // tests): plaintext. Set but unusable: logged, and treated as unset.
+        // tests): plaintext. Set but unusable: refuse to start — carrying on
+        // would make every encrypted webhook unreadable and store new ones
+        // in plaintext. (portal-app checks this first, with a clean error.)
+        #[allow(clippy::panic)]
         let secrets = match portal_db::SecretBox::from_env() {
             Ok(secrets) => secrets.map(Arc::new),
-            Err(e) => {
-                tracing::error!(error = %e,
-                    "PORTAL_SECRETS_KEY is unusable; webhook URLs will not be encrypted");
-                None
-            }
+            Err(e) => panic!("refusing to start: {e}"),
         };
         let notifier = crate::notifications::Notifier::from_env(Arc::new(
             portal_db::PgNotificationRepository::new(db_pool.clone()).with_secrets(secrets),

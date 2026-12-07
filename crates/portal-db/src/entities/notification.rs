@@ -34,6 +34,8 @@ pub struct TournamentNotificationSettingsRow {
     pub last_delivered_at: Option<DateTime<Utc>>,
     pub last_failed_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    pub webhook_revision: i32,
+    pub consecutive_rate_limits: i32,
 }
 
 /// A row of `notification_deliveries`.
@@ -50,6 +52,7 @@ pub struct NotificationDeliveryRow {
     pub next_attempt_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub claimed_at: Option<DateTime<Utc>>,
+    pub claim_token: Option<Uuid>,
     pub sent_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub discord_message_id: Option<i64>,
@@ -72,6 +75,7 @@ pub struct MatchNotificationContextRow {
     pub participant2_score: Option<i32>,
     pub winner_registration_id: Option<Uuid>,
     pub status: String,
+    pub latest_reservation_id: Option<Uuid>,
 }
 
 /// One side of an open check-in window that has not checked in.

@@ -82,7 +82,9 @@ pub type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// A local stand-in for Discord. Records every post and answers by the
 /// webhook path:
-/// - `missing`: 404 (a deleted webhook);
+/// - `missing`: 404 (a deleted webhook); `flaky404`: 404 to the first post;
+/// - `cloudflare`: 429 with an HTML body and no headers (an IP block);
+/// - `always429`: 429 with `retry_after: 0.5`, every time;
 /// - `revoked`: 401;
 /// - `fail2`: 500 to the first two posts, then 204;
 /// - `ratelimited`: 429 with `retry_after: 30` to the first post, then 204;
@@ -105,8 +107,17 @@ pub async fn discord_stub() -> (String, Seen) {
                         recorded.push((rest.clone(), body));
                         earlier
                     };
-                    if rest.contains("missing") {
+                    if rest.contains("missing") || (rest.contains("flaky404") && earlier < 1) {
                         StatusCode::NOT_FOUND.into_response()
+                    } else if rest.contains("cloudflare") {
+                        (StatusCode::TOO_MANY_REQUESTS, "<html>Access denied</html>")
+                            .into_response()
+                    } else if rest.contains("always429") {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({ "retry_after": 0.5, "global": false })),
+                        )
+                            .into_response()
                     } else if rest.contains("revoked") {
                         StatusCode::UNAUTHORIZED.into_response()
                     } else if rest.contains("fail2") && earlier < 2 {

@@ -33,8 +33,9 @@ use portal_core::TournamentId;
 use portal_db::PgNotificationRepository;
 use portal_discord::{ChannelPost, SendOutcome, WebhookClient, channel_message};
 use portal_domain::entities::notification::{
-    BROKEN_WEBHOOK_DELETED, BROKEN_WEBHOOK_UNAUTHORIZED, ChannelPostPayload, DeliveryResult,
-    DeliveryStatus, DeliveryTargetKind, NotificationDelivery,
+    BROKEN_WEBHOOK_DELETED, BROKEN_WEBHOOK_UNAUTHORIZED, ChannelOutcome, ChannelPostPayload,
+    DeliveryResult, DeliveryStatus, DeliveryTargetKind, NotificationDelivery,
+    RATE_LIMIT_BREAKER_THRESHOLD, rate_limit_breaker_wait,
 };
 use portal_domain::repositories::NotificationRepository as _;
 use portal_domain::services::{NotificationEvent, NotificationService};
@@ -243,13 +244,16 @@ impl Notifier {
         tournament_id: TournamentId,
         tournament_name: &str,
     ) -> Result<SendOutcome, TestSendError> {
-        let url = self
+        let settings = self
             .service
             .settings(tournament_id)
             .await
             .ok()
             .flatten()
-            .and_then(|s| s.discord_webhook_url)
+            .ok_or(TestSendError::NoWebhook)?;
+        let revision = settings.webhook_revision;
+        let url = settings
+            .discord_webhook_url
             .ok_or(TestSendError::NoWebhook)?;
         let now = Instant::now();
         // Check and stamp under the entry lock, so two racing requests
@@ -272,7 +276,9 @@ impl Notifier {
             .execute(&url, &portal_discord::test_message(tournament_name), at)
             .await;
         observability::record_discord_response(&outcome);
-        self.after_channel_send(tournament_id, &outcome, at).await;
+        // A test that gets through also clears a broken mark on this URL.
+        self.after_channel_send(tournament_id, revision, &outcome, at)
+            .await;
         Ok(outcome)
     }
 
@@ -286,11 +292,26 @@ impl Notifier {
     // Delivery worker
     // ------------------------------------------------------------------
 
-    /// Run passes until nothing more is due at `now` (bounded).
+    /// Run passes until nothing more is due at `now` (bounded). Every
+    /// pass sees the same `now`: for tests, which move the clock
+    /// themselves. The worker uses [`Self::drain_deliveries_live`].
     pub async fn drain_deliveries(&self, now: DateTime<Utc>) -> DeliveryPassSummary {
+        self.drain_deliveries_with(|| now).await
+    }
+
+    /// Run passes until nothing more is due, reading the clock afresh for
+    /// each pass.
+    pub async fn drain_deliveries_live(&self) -> DeliveryPassSummary {
+        self.drain_deliveries_with(Utc::now).await
+    }
+
+    async fn drain_deliveries_with(
+        &self,
+        clock: impl Fn() -> DateTime<Utc>,
+    ) -> DeliveryPassSummary {
         let mut total = DeliveryPassSummary::default();
         for _ in 0..MAX_PASSES_PER_DRAIN {
-            let pass = self.run_delivery_pass(now).await;
+            let pass = self.run_delivery_pass(clock()).await;
             total.add(pass);
             if pass.claimed == 0 {
                 break;
@@ -300,7 +321,9 @@ impl Notifier {
     }
 
     /// One pass: expire overdue posts, release stale claims, then send each
-    /// channel's oldest due post. `now` is the pass's clock (tests move it).
+    /// channel's oldest due post. `now` decides what is due and expired
+    /// (tests move it); claims and their staleness use the database's
+    /// clock, so a test's clock can never back-date a lease.
     pub async fn run_delivery_pass(&self, now: DateTime<Utc>) -> DeliveryPassSummary {
         let mut summary = DeliveryPassSummary::default();
         if !self.config.enabled {
@@ -323,8 +346,8 @@ impl Notifier {
             }
             Err(e) => error!(error = %e, "could not expire Discord deliveries"),
         }
-        let stale = now - chrono::Duration::from_std(STALE_CLAIM).unwrap_or_default();
-        match repo.release_stale_deliveries(stale).await {
+        let stale_after = chrono::Duration::from_std(STALE_CLAIM).unwrap_or_default();
+        match repo.release_stale_deliveries(stale_after).await {
             Ok(0) => {}
             Ok(n) => {
                 warn!(
@@ -397,10 +420,26 @@ impl Notifier {
             }
         };
         observability::record_discord_delivery(&d.kind, outcome);
-        if let Err(e) = self.service.repo().finish_delivery(d.id, &result).await {
+        let Some(token) = d.claim_token else {
+            error!(delivery_id = %d.id, "claimed Discord delivery has no lease");
+            return summary;
+        };
+        match self
+            .service
+            .repo()
+            .finish_delivery(d.id, token, &result)
+            .await
+        {
+            Ok(true) => {}
+            // The claim went stale and another pass took it over; its
+            // outcome stands. (The post may have been sent twice.)
+            Ok(false) => warn!(delivery_id = %d.id,
+                "Discord delivery lease lost; this attempt's outcome was discarded"),
             // The claim goes stale and is released; at worst the post is
             // sent twice.
-            error!(delivery_id = %d.id, error = %e, "could not record a Discord delivery");
+            Err(e) => {
+                error!(delivery_id = %d.id, error = %e, "could not record a Discord delivery");
+            }
         }
         summary
     }
@@ -467,9 +506,13 @@ impl Notifier {
             },
             self.public_url.as_deref(),
         );
+        let revision = settings.webhook_revision;
         let outcome = self.client.execute(&url, &body, now).await;
         observability::record_discord_response(&outcome);
-        if self.after_channel_send(tournament_id, &outcome, now).await {
+        if self
+            .after_channel_send(tournament_id, revision, &outcome, now)
+            .await
+        {
             summary.webhooks_broken += 1;
         }
         let detail = outcome.describe();
@@ -492,11 +535,20 @@ impl Notifier {
             }
             SendOutcome::RateLimited { retry_after, scope } => {
                 observability::record_discord_rate_limited(scope.as_str());
+                // Circuit breaker: a channel that keeps getting 429s (each
+                // counts towards Discord's invalid-request ban) backs off
+                // for minutes, whatever retry_after said.
+                let streak = settings.consecutive_rate_limits + 1;
+                let wait = if streak >= RATE_LIMIT_BREAKER_THRESHOLD {
+                    retry_after.max(rate_limit_breaker_wait())
+                } else {
+                    retry_after
+                };
                 warn!(%tournament_id, delivery_id = %d.id, scope = scope.as_str(),
-                    retry_after_ms = retry_after.num_milliseconds(),
-                    "Discord rate-limited a post");
+                    retry_after_ms = retry_after.num_milliseconds(), streak,
+                    wait_ms = wait.num_milliseconds(), "Discord rate-limited a post");
                 DeliveryResult::Retry {
-                    next_attempt_at: now + retry_after,
+                    next_attempt_at: now + wait,
                     error: detail,
                     counts_as_attempt: false,
                 }
@@ -531,24 +583,29 @@ impl Notifier {
     async fn after_channel_send(
         &self,
         tournament_id: TournamentId,
+        revision: i32,
         outcome: &SendOutcome,
         at: DateTime<Utc>,
     ) -> bool {
         let repo = self.service.repo();
-        let (error, broken) = match outcome {
-            SendOutcome::Sent { .. } => (None, None),
+        let detail = outcome.describe();
+        let (health, broken) = match outcome {
+            SendOutcome::Sent { .. } => (ChannelOutcome::Delivered, None),
             // Nothing was sent; not a failure of the channel.
             SendOutcome::Deferred { .. } => return false,
-            SendOutcome::WebhookGone { status: 404 } => {
-                (Some(outcome.describe()), Some(BROKEN_WEBHOOK_DELETED))
-            }
-            SendOutcome::WebhookGone { .. } => {
-                (Some(outcome.describe()), Some(BROKEN_WEBHOOK_UNAUTHORIZED))
-            }
-            other => (Some(other.describe()), None),
+            SendOutcome::RateLimited { .. } => (ChannelOutcome::RateLimited(&detail), None),
+            SendOutcome::WebhookGone { status: 404 } => (
+                ChannelOutcome::Failed(&detail),
+                Some(BROKEN_WEBHOOK_DELETED),
+            ),
+            SendOutcome::WebhookGone { .. } => (
+                ChannelOutcome::Failed(&detail),
+                Some(BROKEN_WEBHOOK_UNAUTHORIZED),
+            ),
+            _ => (ChannelOutcome::Failed(&detail), None),
         };
         if let Err(e) = repo
-            .record_channel_outcome(tournament_id, at, error.as_deref())
+            .record_channel_outcome(tournament_id, revision, at, health)
             .await
         {
             warn!(%tournament_id, error = %e, "could not record Discord delivery health");
@@ -556,7 +613,12 @@ impl Notifier {
         let Some(reason) = broken else {
             return false;
         };
-        if let Err(e) = repo.mark_webhook_broken(tournament_id, reason, at).await {
+        // Only the URL revision that answered 404/401 is marked: an
+        // organiser may have pasted a new one meanwhile.
+        if let Err(e) = repo
+            .mark_webhook_broken(tournament_id, revision, reason, at)
+            .await
+        {
             error!(%tournament_id, error = %e, "could not mark a Discord webhook broken");
             return false;
         }
@@ -627,7 +689,7 @@ pub fn spawn_delivery_task(state: AppState, shutdown: Arc<Notify>) -> JoinHandle
                     return;
                 }
             }
-            let summary = notifier.drain_deliveries(Utc::now()).await;
+            let summary = notifier.drain_deliveries_live().await;
             if summary.claimed > 0 || summary.expired > 0 || summary.released > 0 {
                 info!(?summary, "Discord delivery pass");
             }

@@ -10,9 +10,9 @@ use portal_core::ids::{
     TournamentRegistrationId, UserId,
 };
 use portal_domain::entities::notification::{
-    Audience, CheckInReminderCandidate, DeliveryResult, DeliveryStatus, DeliveryTargetKind,
-    MatchNotificationContext, NewDelivery, NewNotification, Notification, NotificationDelivery,
-    OutboxStats, TournamentNotificationSettings,
+    Audience, ChannelOutcome, CheckInReminderCandidate, DeliveryResult, DeliveryStatus,
+    DeliveryTargetKind, MatchNotificationContext, NewDelivery, NewNotification, Notification,
+    NotificationDelivery, OutboxStats, TournamentNotificationSettings,
 };
 use portal_domain::repositories::NotificationRepository;
 use uuid::Uuid;
@@ -135,6 +135,8 @@ impl PgNotificationRepository {
             last_delivered_at: r.last_delivered_at,
             last_failed_at: r.last_failed_at,
             last_error: r.last_error,
+            webhook_revision: r.webhook_revision,
+            consecutive_rate_limits: r.consecutive_rate_limits,
         }
     }
 }
@@ -154,6 +156,7 @@ impl From<NotificationDeliveryRow> for NotificationDelivery {
             next_attempt_at: r.next_attempt_at,
             expires_at: r.expires_at,
             claimed_at: r.claimed_at,
+            claim_token: r.claim_token,
             sent_at: r.sent_at,
             last_error: r.last_error,
             discord_message_id: r.discord_message_id,
@@ -196,7 +199,9 @@ impl NotificationRepository for PgNotificationRepository {
                    tm.participant1_registration_id, tm.participant1_name,
                    tm.participant2_registration_id, tm.participant2_name,
                    tm.participant1_score, tm.participant2_score, tm.winner_registration_id,
-                   tm.status
+                   tm.status,
+                   (SELECT sr.id FROM server_reservations sr WHERE sr.match_id = tm.id
+                    ORDER BY sr.created_at DESC, sr.id DESC LIMIT 1) AS latest_reservation_id
             FROM tournament_matches tm
             JOIN tournaments t ON t.id = tm.tournament_id
             WHERE tm.id = $1
@@ -226,6 +231,7 @@ impl NotificationRepository for PgNotificationRepository {
                 .winner_registration_id
                 .map(TournamentRegistrationId::from_uuid),
             status: r.status,
+            latest_reservation_id: r.latest_reservation_id,
         }))
     }
 
@@ -516,6 +522,10 @@ impl NotificationRepository for PgNotificationRepository {
                     THEN NULL ELSE tournament_notification_settings.webhook_broken_at END,
                 webhook_broken_reason = CASE WHEN $5
                     THEN NULL ELSE tournament_notification_settings.webhook_broken_reason END,
+                webhook_revision = tournament_notification_settings.webhook_revision
+                    + CASE WHEN $5 THEN 1 ELSE 0 END,
+                consecutive_rate_limits = CASE WHEN $5
+                    THEN 0 ELSE tournament_notification_settings.consecutive_rate_limits END,
                 updated_at = NOW(),
                 updated_by = EXCLUDED.updated_by
             RETURNING *
@@ -574,16 +584,19 @@ impl NotificationRepository for PgNotificationRepository {
 
     async fn release_stale_deliveries(
         &self,
-        claimed_before: DateTime<Utc>,
+        stale_after: chrono::Duration,
     ) -> Result<u64, DomainError> {
+        #[allow(clippy::cast_precision_loss)]
+        let secs = stale_after.num_milliseconds() as f64 / 1000.0;
         let done = sqlx::query(
             r"
             UPDATE notification_deliveries
-            SET status = 'pending', claimed_at = NULL
-            WHERE status = 'sending' AND claimed_at < $1
+            SET status = 'pending', claimed_at = NULL, claim_token = NULL
+            WHERE status = 'sending'
+              AND claimed_at < clock_timestamp() - make_interval(secs => $1)
             ",
         )
-        .bind(claimed_before)
+        .bind(secs)
         .execute(&self.pool)
         .await
         .map_err(|e| db(&e))?;
@@ -625,7 +638,7 @@ impl NotificationRepository for PgNotificationRepository {
                 LIMIT $2
             )
             UPDATE notification_deliveries d
-            SET status = 'sending', claimed_at = $1
+            SET status = 'sending', claimed_at = clock_timestamp(), claim_token = gen_random_uuid()
             FROM ready
             WHERE d.id = ready.id AND d.status = 'pending'
             RETURNING d.*
@@ -642,8 +655,11 @@ impl NotificationRepository for PgNotificationRepository {
     async fn finish_delivery(
         &self,
         id: NotificationDeliveryId,
+        claim_token: Uuid,
         result: &DeliveryResult,
-    ) -> Result<(), DomainError> {
+    ) -> Result<bool, DomainError> {
+        // Every update is fenced on the lease: a worker whose claim went
+        // stale and was taken over must not overwrite the newer state.
         let query = match result {
             DeliveryResult::Sent {
                 at,
@@ -651,12 +667,13 @@ impl NotificationRepository for PgNotificationRepository {
             } => sqlx::query(
                 r"
                 UPDATE notification_deliveries
-                SET status = 'sent', sent_at = $2, discord_message_id = $3, claimed_at = NULL,
-                    last_error = NULL
-                WHERE id = $1
+                SET status = 'sent', sent_at = $3, discord_message_id = $4, claimed_at = NULL,
+                    claim_token = NULL, last_error = NULL
+                WHERE id = $1 AND status = 'sending' AND claim_token = $2
                 ",
             )
             .bind(id.as_uuid())
+            .bind(claim_token)
             .bind(*at)
             .bind(*discord_message_id),
             DeliveryResult::Retry {
@@ -666,34 +683,38 @@ impl NotificationRepository for PgNotificationRepository {
             } => sqlx::query(
                 r"
                 UPDATE notification_deliveries
-                SET status = 'pending', next_attempt_at = $2, last_error = $3,
-                    attempts = attempts + CASE WHEN $4 THEN 1 ELSE 0 END, claimed_at = NULL
-                WHERE id = $1
+                SET status = 'pending', next_attempt_at = $3, last_error = $4,
+                    attempts = attempts + CASE WHEN $5 THEN 1 ELSE 0 END,
+                    claimed_at = NULL, claim_token = NULL
+                WHERE id = $1 AND status = 'sending' AND claim_token = $2
                 ",
             )
             .bind(id.as_uuid())
+            .bind(claim_token)
             .bind(*next_attempt_at)
             .bind(clip(error))
             .bind(*counts_as_attempt),
             DeliveryResult::Finished { status, error } => sqlx::query(
                 r"
                 UPDATE notification_deliveries
-                SET status = $2, last_error = $3, claimed_at = NULL,
-                    attempts = attempts + CASE WHEN $2 = 'failed' THEN 1 ELSE 0 END
-                WHERE id = $1
+                SET status = $3, last_error = $4, claimed_at = NULL, claim_token = NULL,
+                    attempts = attempts + CASE WHEN $3 = 'failed' THEN 1 ELSE 0 END
+                WHERE id = $1 AND status = 'sending' AND claim_token = $2
                 ",
             )
             .bind(id.as_uuid())
+            .bind(claim_token)
             .bind(status.as_str())
             .bind(clip(error)),
         };
-        query.execute(&self.pool).await.map_err(|e| db(&e))?;
-        Ok(())
+        let done = query.execute(&self.pool).await.map_err(|e| db(&e))?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn mark_webhook_broken(
         &self,
         tournament_id: TournamentId,
+        revision: i32,
         reason: &str,
         at: DateTime<Utc>,
     ) -> Result<(), DomainError> {
@@ -701,12 +722,13 @@ impl NotificationRepository for PgNotificationRepository {
             r"
             UPDATE tournament_notification_settings
             SET webhook_broken_at = COALESCE(webhook_broken_at, $2), webhook_broken_reason = $3
-            WHERE tournament_id = $1
+            WHERE tournament_id = $1 AND webhook_revision = $4
             ",
         )
         .bind(tournament_id.as_uuid())
         .bind(at)
         .bind(clip(reason))
+        .bind(revision)
         .execute(&self.pool)
         .await
         .map_err(|e| db(&e))?;
@@ -716,23 +738,44 @@ impl NotificationRepository for PgNotificationRepository {
     async fn record_channel_outcome(
         &self,
         tournament_id: TournamentId,
+        revision: i32,
         at: DateTime<Utc>,
-        error: Option<&str>,
+        outcome: ChannelOutcome<'_>,
     ) -> Result<(), DomainError> {
-        let query = match error {
-            None => sqlx::query(
+        let query = match outcome {
+            // A success proves the webhook works: clear a broken mark on the
+            // same URL revision, and the 429 streak.
+            ChannelOutcome::Delivered => sqlx::query(
                 r"
                 UPDATE tournament_notification_settings
-                SET last_delivered_at = GREATEST(last_delivered_at, $2)
+                SET last_delivered_at = GREATEST(last_delivered_at, $2),
+                    consecutive_rate_limits = 0,
+                    webhook_broken_at = CASE WHEN webhook_revision = $3
+                        THEN NULL ELSE webhook_broken_at END,
+                    webhook_broken_reason = CASE WHEN webhook_revision = $3
+                        THEN NULL ELSE webhook_broken_reason END
                 WHERE tournament_id = $1
                 ",
             )
             .bind(tournament_id.as_uuid())
-            .bind(at),
-            Some(error) => sqlx::query(
+            .bind(at)
+            .bind(revision),
+            ChannelOutcome::RateLimited(error) => sqlx::query(
                 r"
                 UPDATE tournament_notification_settings
-                SET last_failed_at = GREATEST(last_failed_at, $2), last_error = $3
+                SET last_failed_at = GREATEST(last_failed_at, $2), last_error = $3,
+                    consecutive_rate_limits = consecutive_rate_limits + 1
+                WHERE tournament_id = $1
+                ",
+            )
+            .bind(tournament_id.as_uuid())
+            .bind(at)
+            .bind(clip(error)),
+            ChannelOutcome::Failed(error) => sqlx::query(
+                r"
+                UPDATE tournament_notification_settings
+                SET last_failed_at = GREATEST(last_failed_at, $2), last_error = $3,
+                    consecutive_rate_limits = 0
                 WHERE tournament_id = $1
                 ",
             )
@@ -804,7 +847,10 @@ impl NotificationRepository for PgNotificationRepository {
             r"
             UPDATE notification_deliveries
             SET status = 'pending', attempts = 0, next_attempt_at = $4, expires_at = $5,
-                claimed_at = NULL
+                claimed_at = NULL, claim_token = NULL,
+                -- To the back of the queue: a retried old post must not
+                -- jump ahead of newer ones.
+                created_at = clock_timestamp()
             WHERE id = $3 AND target_kind = $1 AND target_id = $2
               AND status IN ('failed', 'expired', 'skipped') AND kind <> 'legacy'
             RETURNING *

@@ -535,14 +535,19 @@ pub fn validate_webhook_url(url: &str) -> Result<(), DomainError> {
 /// The channel's key for a match result: the same for the game server's
 /// report and for the confirmed result, so the channel is told once unless
 /// the result changed in between.
+///
+/// It includes the match's latest server reservation, so a match that was
+/// reset and played again on a new server is announced again.
 fn result_channel_key(
-    match_id: TournamentMatchId,
+    ctx: &MatchNotificationContext,
     winner: TournamentRegistrationId,
     score1: i32,
     score2: i32,
 ) -> String {
     format!(
-        "result:{match_id}:{winner}:{}-{}",
+        "result:{}:{}:{winner}:{}-{}",
+        ctx.match_id,
+        ctx.play_key(),
         score1.max(score2),
         score1.min(score2)
     )
@@ -773,7 +778,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 ctx.participant2_score,
             ) {
                 (Some(w), Some(a), Some(b)) if status == "completed" => {
-                    Some(result_channel_key(ctx.match_id, w, a, b))
+                    Some(result_channel_key(ctx, w, a, b))
                 }
                 _ => None,
             };
@@ -828,7 +833,9 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                 kind: NotificationKind::MatchLive,
                 title,
                 body,
-                dedupe_key: format!("live:{}:{game_number}", ctx.match_id),
+                // Per reservation: a reset match replayed on a new server
+                // goes live again.
+                dedupe_key: format!("live:{}:{}:{game_number}", ctx.match_id, ctx.play_key()),
                 channel_key: None,
                 recipients: both,
                 audience: Audience::Roster,
@@ -860,7 +867,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                     a.max(b),
                     a.min(b)
                 ),
-                dedupe_key: format!("map:{}:{game_number}", ctx.match_id),
+                dedupe_key: format!("map:{}:{}:{game_number}", ctx.match_id, ctx.play_key()),
                 channel_key: None,
                 recipients: both,
                 audience: Audience::Roster,
@@ -882,7 +889,7 @@ fn draft(event: &NotificationEvent, ctx: &MatchNotificationContext) -> Option<Dr
                     a.max(b),
                     a.min(b)
                 ),
-                dedupe_key: result_channel_key(ctx.match_id, *winner, a, b),
+                dedupe_key: result_channel_key(ctx, *winner, a, b),
                 channel_key: None,
                 recipients: both,
                 audience: Audience::Roster,

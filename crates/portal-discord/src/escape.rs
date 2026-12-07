@@ -45,7 +45,8 @@ pub fn escape_markdown(text: &str) -> String {
                 out.push('@');
                 out.push(ZWSP);
             }
-            c if c.is_control() => out.push(' '),
+            // U+2028/U+2029 are line breaks too, though not "control".
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => out.push(' '),
             c if SPECIAL.contains(&c) => {
                 out.push('\\');
                 out.push(c);
@@ -122,6 +123,7 @@ mod tests {
     #[test]
     fn line_breaks_are_flattened() {
         assert_eq!(escape_markdown("a\n# b\r\nc"), "a \\# b  c");
+        assert_eq!(escape_markdown("a\u{2028}> b\u{2029}c"), "a \\> b c");
     }
 
     #[test]

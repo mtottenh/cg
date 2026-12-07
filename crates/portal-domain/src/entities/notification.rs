@@ -208,6 +208,18 @@ pub struct MatchNotificationContext {
     pub winner_registration_id: Option<TournamentRegistrationId>,
     /// The match status as stored (`completed`, `forfeit`, …).
     pub status: String,
+    /// The match's most recent game-server reservation. A reset match is
+    /// played on a new one, so channel keys that include it post the replay.
+    pub latest_reservation_id: Option<uuid::Uuid>,
+}
+
+impl MatchNotificationContext {
+    /// The latest reservation as a key part (`-` when none).
+    #[must_use]
+    pub fn play_key(&self) -> String {
+        self.latest_reservation_id
+            .map_or_else(|| "-".to_string(), |r| r.to_string())
+    }
 }
 
 impl MatchNotificationContext {
@@ -296,6 +308,33 @@ pub struct TournamentNotificationSettings {
     pub last_failed_at: Option<DateTime<Utc>>,
     /// The last failure, without the URL.
     pub last_error: Option<String>,
+    /// Bumped each time the URL is saved; ties a broken mark to the URL that
+    /// was sent to.
+    pub webhook_revision: i32,
+    /// 429s in a row from the channel's webhook.
+    pub consecutive_rate_limits: i32,
+}
+
+/// After this many 429s in a row a channel backs off for
+/// [`RATE_LIMIT_BREAKER_WAIT`] and the admin card says it is rate-limited.
+pub const RATE_LIMIT_BREAKER_THRESHOLD: i32 = 5;
+
+/// How long a channel past [`RATE_LIMIT_BREAKER_THRESHOLD`] waits.
+#[must_use]
+pub fn rate_limit_breaker_wait() -> chrono::Duration {
+    chrono::Duration::minutes(10)
+}
+
+/// How a send to a tournament's channel went, for its health record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelOutcome<'a> {
+    /// Discord took it: clears the error streaks (and a broken mark on the
+    /// same webhook revision).
+    Delivered,
+    /// Discord answered 429.
+    RateLimited(&'a str),
+    /// Any other failure.
+    Failed(&'a str),
 }
 
 impl TournamentNotificationSettings {
@@ -439,6 +478,8 @@ pub struct NotificationDelivery {
     pub next_attempt_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub claimed_at: Option<DateTime<Utc>>,
+    /// The current claim's lease (see `finish_delivery`).
+    pub claim_token: Option<uuid::Uuid>,
     pub sent_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub discord_message_id: Option<i64>,

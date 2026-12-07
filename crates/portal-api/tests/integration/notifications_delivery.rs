@@ -13,6 +13,7 @@ use portal_api::notifications::{DeliveryConfig, Notifier};
 use portal_api::state::AppState;
 use portal_core::{TournamentId, TournamentMatchId, UserId};
 use portal_db::{PgNotificationRepository, SecretBox};
+use portal_domain::entities::notification::{DeliveryResult, DeliveryStatus};
 use portal_domain::repositories::NotificationRepository;
 use portal_domain::services::NotificationEvent;
 use portal_test::prelude::*;
@@ -484,4 +485,220 @@ async fn webhook_urls_are_encrypted_at_rest() {
         .clone();
     assert_eq!(body["discord_webhook_configured"], true, "{body}");
     assert_eq!(body["delivery"]["state"], "unreadable", "{body}");
+}
+
+async fn status_of(f: &Fixture, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT status FROM notification_deliveries WHERE id = $1")
+        .bind(id)
+        .fetch_one(f.app.pool())
+        .await
+        .unwrap()
+}
+
+/// A worker whose claim went stale (it looked dead) and was taken over by
+/// another pass cannot overwrite the newer outcome when it finally answers.
+#[tokio::test]
+async fn a_late_finisher_after_a_stale_takeover_changes_nothing() {
+    let f = fixture("dlv-lease", "19/good-token").await;
+    queue_post(&f, 30).await;
+    let repo = f.state.notifier.service.repo();
+    // Worker A claims the post, then stalls.
+    let claimed = repo.claim_deliveries(Utc::now(), 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    let (id, a_token) = (claimed[0].id, claimed[0].claim_token.unwrap());
+    // Long enough for its claim to look abandoned.
+    sqlx::query(
+        "UPDATE notification_deliveries SET claimed_at = clock_timestamp() - INTERVAL '10 minutes'
+         WHERE id = $1",
+    )
+    .bind(id.as_uuid())
+    .execute(f.app.pool())
+    .await
+    .unwrap();
+    // Worker B releases it, claims it afresh and sends it.
+    let pass = f.state.notifier.drain_deliveries(Utc::now()).await;
+    assert_eq!((pass.released, pass.sent), (1, 1), "{pass:?}");
+    assert_eq!(status_of(&f, id.as_uuid()).await, "sent");
+
+    // Worker A wakes up with a failure: it must not undo B's success.
+    let applied = repo
+        .finish_delivery(
+            id,
+            a_token,
+            &DeliveryResult::Retry {
+                next_attempt_at: Utc::now(),
+                error: "late".to_string(),
+                counts_as_attempt: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied, "the stale lease was honoured");
+    let applied = repo
+        .finish_delivery(
+            id,
+            a_token,
+            &DeliveryResult::Finished {
+                status: DeliveryStatus::Failed,
+                error: "late".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!applied);
+    assert_eq!(status_of(&f, id.as_uuid()).await, "sent");
+    f.state.notifier.drain_deliveries(Utc::now()).await;
+    assert_eq!(hits(&f.seen, "19/good-token"), 1, "sent once");
+}
+
+/// Two workers draining the same outbox at once never send one delivery
+/// twice, and between them send everything. (Per-channel order is covered
+/// by `discord_follows_a_match_played_on_the_game_server`.)
+#[tokio::test]
+async fn concurrent_workers_send_each_delivery_once() {
+    let f = fixture("dlv-race-a", "20/good-token").await;
+    // Two more channels.
+    let mut channels = vec![(f.mid.clone(), "20/good-token".to_string())];
+    for (n, slug) in [(21, "dlv-race-b"), (22, "dlv-race-c")] {
+        let (tid, mid, _r1, _r2, _o) =
+            create_tournament_with_matches_and_opponent(&f.app, slug).await;
+        connect(&f.app, &tid, &format!("{n}/good-token")).await;
+        channels.push((mid, format!("{n}/good-token")));
+    }
+    for (mid, _) in &channels {
+        for hours in [30, 31, 32] {
+            f.state
+                .notifier
+                .emit(NotificationEvent::MatchTimeSet {
+                    match_id: mid.parse::<TournamentMatchId>().unwrap(),
+                    scheduled_at: Utc::now() + Duration::hours(hours),
+                })
+                .await;
+        }
+    }
+    let other = Notifier::new(
+        Arc::new(PgNotificationRepository::new(f.app.pool().clone())),
+        None,
+        DeliveryConfig { enabled: true },
+    );
+    other.redirect_discord_for_tests(&f.stub);
+    for _ in 0..5 {
+        let now = Utc::now();
+        tokio::join!(
+            f.state.notifier.drain_deliveries(now),
+            other.drain_deliveries(now)
+        );
+    }
+    for (_, path) in &channels {
+        assert_eq!(hits(&f.seen, path), 3, "{path}");
+    }
+    let unsent: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM notification_deliveries WHERE status <> 'sent'")
+            .fetch_one(f.app.pool())
+            .await
+            .unwrap();
+    assert_eq!(unsent, 0);
+}
+
+/// A 404 from a URL the organiser has since replaced does not mark the new
+/// one broken.
+#[tokio::test]
+async fn a_late_404_does_not_break_a_newly_saved_webhook() {
+    let f = fixture("dlv-revision", "23/good-token").await;
+    let tid: TournamentId = f.tid.parse().unwrap();
+    let repo = f.state.notifier.service.repo();
+    let old = repo
+        .get_settings(tid)
+        .await
+        .unwrap()
+        .unwrap()
+        .webhook_revision;
+    connect(&f.app, &f.tid, "24/new-token").await;
+    let new = repo
+        .get_settings(tid)
+        .await
+        .unwrap()
+        .unwrap()
+        .webhook_revision;
+    assert!(new > old);
+    repo.mark_webhook_broken(tid, old, "webhook_deleted", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(health(&f).await["delivery"]["webhook_broken"], false);
+    repo.mark_webhook_broken(tid, new, "webhook_deleted", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(health(&f).await["delivery"]["webhook_broken"], true);
+}
+
+/// A webhook marked broken that works again (Discord hiccup, restored
+/// webhook) is cleared by a successful test message, and the waiting posts
+/// go.
+#[tokio::test]
+async fn a_successful_test_message_clears_a_broken_mark() {
+    let f = fixture("dlv-unbreak", "25/flaky404-token").await;
+    queue_post(&f, 30).await;
+    queue_post(&f, 31).await;
+    f.state.notifier.drain_deliveries(Utc::now()).await;
+    assert_eq!(health(&f).await["delivery"]["state"], "broken");
+
+    let test = f
+        .app
+        .post_auth(&format!("{}/test", settings_url(&f.tid)))
+        .await;
+    test.assert_status(StatusCode::OK);
+    assert_eq!(test.json::<Value>()["data"]["delivered"], true);
+    let delivery = health(&f).await["delivery"].clone();
+    assert_eq!(delivery["webhook_broken"], false, "{delivery}");
+    assert_eq!(delivery["state"], "healthy", "{delivery}");
+    let pass = f.state.notifier.drain_deliveries(Utc::now()).await;
+    assert_eq!(pass.sent, 1, "{pass:?}");
+}
+
+/// A 429 that did not come from Discord's API (no JSON body: a Cloudflare
+/// block) waits at least a minute instead of hammering every second.
+#[tokio::test]
+async fn a_bodiless_429_waits_at_least_a_minute() {
+    let f = fixture("dlv-cf", "26/cloudflare-token").await;
+    queue_post(&f, 30).await;
+    let now = Utc::now();
+    f.state.notifier.drain_deliveries(now).await;
+    let due = next_attempt_at(&f).await;
+    assert!(
+        due >= now + Duration::seconds(60) - Duration::milliseconds(1),
+        "{due} vs {now}"
+    );
+    f.state
+        .notifier
+        .drain_deliveries(now + Duration::seconds(30))
+        .await;
+    assert_eq!(hits(&f.seen, "26/cloudflare-token"), 1);
+}
+
+/// A webhook that keeps answering 429 trips the breaker: it backs off for
+/// minutes and the admin card says it is rate-limited.
+#[tokio::test]
+async fn repeated_429s_trip_the_breaker() {
+    let f = fixture("dlv-breaker", "27/always429-token").await;
+    queue_post(&f, 30).await;
+    let start = Utc::now();
+    let mut now = start;
+    for _ in 0..5 {
+        f.state.notifier.drain_deliveries(now).await;
+        now += Duration::seconds(2);
+    }
+    assert_eq!(hits(&f.seen, "27/always429-token"), 5);
+    let due = next_attempt_at(&f).await;
+    assert!(
+        due >= now - Duration::seconds(2) + Duration::minutes(10) - Duration::milliseconds(1),
+        "{due}"
+    );
+    let delivery = health(&f).await["delivery"].clone();
+    assert_eq!(delivery["state"], "rate_limited", "{delivery}");
+    assert_eq!(delivery["consecutive_rate_limits"], 5, "{delivery}");
+    f.state
+        .notifier
+        .drain_deliveries(now + Duration::minutes(5))
+        .await;
+    assert_eq!(hits(&f.seen, "27/always429-token"), 5, "backed off");
 }

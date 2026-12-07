@@ -72,6 +72,11 @@ async fn main() -> Result<()> {
         token_config.access_token_expiry_minutes, token_config.refresh_token_expiry_minutes
     );
 
+    // A PORTAL_SECRETS_KEY that is set but unusable would make stored
+    // webhook URLs unreadable and new ones plaintext: refuse to start.
+    // Unset is fine (plaintext; development).
+    portal_db::SecretBox::from_env().map_err(|e| anyhow::anyhow!("refusing to start: {e}"))?;
+
     // Create app state
     let state = AppState::new(pool, jwt_secret)
         .await

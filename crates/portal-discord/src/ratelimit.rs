@@ -103,12 +103,16 @@ impl RateLimiter {
         Self::default()
     }
 
+    /// A limit is kept per (bucket, major parameter). Discord's
+    /// `X-RateLimit-Bucket` names a *kind* of limit, and every webhook
+    /// (its id and token, the major parameter, which `route` hashes) has
+    /// its own budget in it: two channels sharing a bucket hash must not
+    /// share a budget.
     fn bucket_key(state: &State, route: u64) -> String {
-        state
-            .routes
-            .get(&route)
-            .cloned()
-            .unwrap_or_else(|| format!("route:{route:x}"))
+        state.routes.get(&route).map_or_else(
+            || format!("route:{route:x}"),
+            |bucket| format!("{bucket}:{route:x}"),
+        )
     }
 
     /// When a send on `route` may go, if it may not go at `now`.
@@ -232,12 +236,19 @@ mod tests {
     }
 
     #[test]
-    fn routes_sharing_a_bucket_share_its_limit() {
+    fn webhooks_with_the_same_bucket_hash_have_their_own_budgets() {
         let now = Utc.with_ymd_and_hms(2026, 12, 6, 20, 0, 0).unwrap();
         let rl = RateLimiter::new();
-        rl.observe(1, &headers("shared", 1, 5.0), now);
+        // Channel 1 used up its budget; channel 2, same bucket hash, has
+        // plenty. Neither blocks or unblocks the other.
+        rl.observe(1, &headers("shared", 0, 5.0), now);
+        rl.observe(2, &headers("shared", 4, 5.0), now);
+        assert!(rl.blocked_until(1, now).is_some(), "channel 1 is empty");
+        assert_eq!(rl.blocked_until(2, now), None, "channel 2 is not");
         rl.observe(2, &headers("shared", 0, 5.0), now);
-        assert!(rl.blocked_until(1, now).is_some());
+        rl.observe(1, &headers("shared", 3, 5.0), now);
+        assert_eq!(rl.blocked_until(1, now), None);
+        assert!(rl.blocked_until(2, now).is_some());
     }
 
     #[test]

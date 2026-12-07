@@ -9,9 +9,9 @@ use portal_core::ids::{
 };
 
 use crate::entities::notification::{
-    Audience, CheckInReminderCandidate, DeliveryResult, DeliveryStatus, DeliveryTargetKind,
-    MatchNotificationContext, NewDelivery, NewNotification, Notification, NotificationDelivery,
-    OutboxStats, TournamentNotificationSettings,
+    Audience, ChannelOutcome, CheckInReminderCandidate, DeliveryResult, DeliveryStatus,
+    DeliveryTargetKind, MatchNotificationContext, NewDelivery, NewNotification, Notification,
+    NotificationDelivery, OutboxStats, TournamentNotificationSettings,
 };
 
 /// Storage for notifications and their delivery settings.
@@ -108,45 +108,54 @@ pub trait NotificationRepository: Send + Sync + 'static {
     /// kinds.
     async fn expire_deliveries(&self, now: DateTime<Utc>) -> Result<Vec<String>, DomainError>;
 
-    /// Put deliveries claimed before `claimed_before` and never finished (the
-    /// worker died mid-send) back to `pending`.
+    /// Put deliveries claimed longer than `stale_after` ago (by the
+    /// database's clock) and never finished back to `pending`: their worker
+    /// died mid-send. Their lease is void.
     async fn release_stale_deliveries(
         &self,
-        claimed_before: DateTime<Utc>,
+        stale_after: chrono::Duration,
     ) -> Result<u64, DomainError>;
 
-    /// Claim up to `limit` deliveries to send now, marking them `sending`:
-    /// for each target, its oldest pending delivery, when it is due, the
-    /// target has nothing else in flight and its webhook is not broken. One
-    /// per target, so a target's posts go out in the order they were queued.
+    /// Claim up to `limit` deliveries to send now, marking them `sending`
+    /// with a fresh lease (`claim_token`, `claimed_at` from the database's
+    /// clock): for each target, its oldest pending delivery, when it is due
+    /// at `now`, the target has nothing else in flight and its webhook is
+    /// not broken. One per target, so a target's posts go out in the order
+    /// they were queued.
     async fn claim_deliveries(
         &self,
         now: DateTime<Utc>,
         limit: i64,
     ) -> Result<Vec<NotificationDelivery>, DomainError>;
 
-    /// Record how a claimed delivery's attempt ended.
+    /// Record how a claimed delivery's attempt ended — only if the claim
+    /// under `claim_token` is still current. False (and nothing changed)
+    /// when the lease was lost: the claim went stale and was taken again.
     async fn finish_delivery(
         &self,
         id: NotificationDeliveryId,
+        claim_token: uuid::Uuid,
         result: &DeliveryResult,
-    ) -> Result<(), DomainError>;
+    ) -> Result<bool, DomainError>;
 
-    /// Mark the tournament's webhook broken (Discord said it is gone).
+    /// Mark the tournament's webhook broken (Discord said it is gone) if
+    /// its URL is still at `revision`, the one that was sent to.
     async fn mark_webhook_broken(
         &self,
         tournament_id: TournamentId,
+        revision: i32,
         reason: &str,
         at: DateTime<Utc>,
     ) -> Result<(), DomainError>;
 
-    /// Record a send to the tournament's channel: a success when `error` is
-    /// `None`, else the failure.
+    /// Record a send to the tournament's channel (webhook `revision`) for
+    /// its delivery health.
     async fn record_channel_outcome(
         &self,
         tournament_id: TournamentId,
+        revision: i32,
         at: DateTime<Utc>,
-        error: Option<&str>,
+        outcome: ChannelOutcome<'_>,
     ) -> Result<(), DomainError>;
 
     /// A target's deliveries, newest first.
@@ -167,7 +176,9 @@ pub trait NotificationRepository: Send + Sync + 'static {
     ) -> Result<Option<NotificationDelivery>, DomainError>;
 
     /// Queue a finished delivery again (`failed`, `expired`, `skipped`), due
-    /// now, expiring at `expires_at`. `None` when it is not one of those.
+    /// now, expiring at `expires_at`, at the back of its target's queue (so
+    /// it does not jump ahead of newer posts). `None` when it is not one of
+    /// those.
     async fn requeue_delivery(
         &self,
         target_kind: DeliveryTargetKind,

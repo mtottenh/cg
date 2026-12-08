@@ -150,6 +150,10 @@ pub struct LabelTally {
     pub players: usize,
     /// Of those, how many had any evidence.
     pub players_with_evidence: usize,
+    /// Players with evidence for side 1.
+    pub side1_players: usize,
+    /// Players with evidence for side 2.
+    pub side2_players: usize,
     /// Summed evidence weight for side 1.
     pub side1_weight: u32,
     /// Summed evidence weight for side 2.
@@ -157,17 +161,39 @@ pub struct LabelTally {
 }
 
 impl LabelTally {
-    /// The side this team's evidence points to by a clear margin: the
-    /// winning weight must be at least [`CLEAR_MARGIN`] times the losing one.
+    /// The side this team's evidence points to, if it clearly does.
+    ///
+    /// The winning weight must be at least [`CLEAR_MARGIN`] times the
+    /// losing one, AND the winning side's evidence must come from enough
+    /// distinct players ([`Self::min_supporting_players`]): one declared
+    /// lineup row, or one stray Steam ID, does not decide a team.
     #[must_use]
     pub const fn decided_side(&self) -> Option<RegistrationSide> {
         let (a, b) = (self.side1_weight, self.side2_weight);
-        if a > 0 && a >= b.saturating_mul(CLEAR_MARGIN) && a > b {
+        let needed = self.min_supporting_players();
+        if a > 0 && a >= b.saturating_mul(CLEAR_MARGIN) && a > b && self.side1_players >= needed {
             Some(RegistrationSide::One)
-        } else if b > 0 && b >= a.saturating_mul(CLEAR_MARGIN) && b > a {
+        } else if b > 0
+            && b >= a.saturating_mul(CLEAR_MARGIN)
+            && b > a
+            && self.side2_players >= needed
+        {
             Some(RegistrationSide::Two)
         } else {
             None
+        }
+    }
+
+    /// Distinct players whose evidence must back the winning side:
+    /// [`MIN_SUPPORTING_PLAYERS`], or a quarter of the team (rounded up),
+    /// whichever is larger.
+    #[must_use]
+    pub const fn min_supporting_players(&self) -> usize {
+        let quarter = self.players.div_ceil(4);
+        if quarter > MIN_SUPPORTING_PLAYERS {
+            quarter
+        } else {
+            MIN_SUPPORTING_PLAYERS
         }
     }
 }
@@ -188,6 +214,9 @@ impl fmt::Display for LabelTally {
 
 /// How many times the losing side's weight the winning side's must be.
 pub const CLEAR_MARGIN: u32 = 2;
+
+/// The fewest distinct players whose evidence may decide a demo team.
+pub const MIN_SUPPORTING_PLAYERS: usize = 2;
 
 /// The decision for a demo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +412,18 @@ pub fn resolve_demo_team_sides(
         if !counted.is_empty() {
             tally.players_with_evidence += 1;
         }
+        if counted
+            .iter()
+            .any(|(side, _)| *side == RegistrationSide::One)
+        {
+            tally.side1_players += 1;
+        }
+        if counted
+            .iter()
+            .any(|(side, _)| *side == RegistrationSide::Two)
+        {
+            tally.side2_players += 1;
+        }
         for (side, source) in counted {
             match side {
                 RegistrationSide::One => tally.side1_weight += source.weight(),
@@ -466,13 +507,10 @@ pub struct RosterSpan {
 }
 
 impl RosterSpan {
-    /// Whether the seat was held at `at` (or now, when `at` is unknown).
+    /// Whether the seat was held at `at`.
     #[must_use]
-    pub fn held_at(&self, at: Option<DateTime<Utc>>) -> bool {
-        match at {
-            Some(t) => self.joined_at <= t && self.left_at.is_none_or(|left| left > t),
-            None => self.left_at.is_none(),
-        }
+    pub fn held_at(&self, at: DateTime<Utc>) -> bool {
+        self.joined_at <= at && self.left_at.is_none_or(|left| left > at)
     }
 }
 
@@ -489,8 +527,11 @@ pub struct DemoSideFacts {
     pub participant1: SideParticipant,
     pub participant2: SideParticipant,
     pub match_started_at: Option<DateTime<Utc>>,
-    pub match_completed_at: Option<DateTime<Utc>>,
     pub match_scheduled_at: Option<DateTime<Utc>>,
+    /// `(game_number, started_at)` of the match's maps that started
+    /// (`tournament_match_games.started_at`, stamped from MatchZy's
+    /// per-map `going_live`).
+    pub game_started_at: Vec<(i32, DateTime<Utc>)>,
     pub reservations: Vec<ReservationRosterFact>,
     pub roster_spans: Vec<RosterSpan>,
     pub adhoc_members: Vec<SidePlayer>,
@@ -549,26 +590,45 @@ impl DemoSideFacts {
         }
     }
 
-    /// The moment roster membership is judged at: the demo's own date, else
-    /// when the reservation that played it went live, else the match's
-    /// start, completion or schedule. `None` means "now".
+    /// The moment roster membership is judged at, in order of preference:
+    ///
+    /// 1. the demo's own date (metadata `match_date`, from the file name);
+    /// 2. when the map itself went live (`tournament_match_games.started_at`
+    ///    for `game_number`);
+    /// 3. the match's `started_at`, then its `scheduled_at`.
+    ///
+    /// The reservation's `went_live_at` is not used: it is restamped on every
+    /// map's `going_live`, so for map 1 of a series it is a later map's time.
+    /// `None` when there is no time at all; roster evidence is then unusable
+    /// (judging it by today's roster is exactly what misplaced players after
+    /// a roster change).
     #[must_use]
-    pub fn as_of(&self, demo_at: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    pub fn as_of(
+        &self,
+        demo_at: Option<DateTime<Utc>>,
+        game_number: Option<i32>,
+    ) -> Option<DateTime<Utc>> {
         demo_at
             .or_else(|| {
-                self.played_reservations(None)
+                let game = game_number?;
+                self.game_started_at
                     .iter()
-                    .filter_map(|r| r.went_live_at)
-                    .min()
+                    .find(|(n, _)| *n == game)
+                    .map(|(_, at)| *at)
             })
             .or(self.match_started_at)
-            .or(self.match_completed_at)
             .or(self.match_scheduled_at)
     }
 
-    /// The evidence for a demo dated `demo_at` (its metadata `match_date`).
+    /// The evidence for a demo dated `demo_at` (its metadata `match_date`)
+    /// standing for map `game_number`, when known.
     #[must_use]
-    pub fn evidence(&self, demo_at: Option<DateTime<Utc>>) -> Vec<SideEvidence> {
+    pub fn evidence(
+        &self,
+        demo_at: Option<DateTime<Utc>>,
+        game_number: Option<i32>,
+    ) -> Vec<SideEvidence> {
+        let as_of = self.as_of(demo_at, game_number);
         let mut out = Vec::new();
         let mut push = |key: EvidenceKey, side: RegistrationSide, source: SideEvidenceSource| {
             out.push(SideEvidence { key, side, source });
@@ -577,7 +637,7 @@ impl DemoSideFacts {
         // MatchZy config rosters. A Steam ID listed on both sides across the
         // played reservations says nothing and is dropped.
         let mut config_sides: HashMap<String, HashSet<RegistrationSide>> = HashMap::new();
-        for reservation in self.played_reservations(demo_at) {
+        for reservation in self.played_reservations(as_of) {
             for (steam, side) in self.config_rosters(reservation) {
                 config_sides.entry(steam).or_default().insert(side);
             }
@@ -613,8 +673,8 @@ impl DemoSideFacts {
                 );
             }
         }
-        let as_of = self.as_of(demo_at);
-        for span in self.roster_spans.iter().filter(|s| s.held_at(as_of)) {
+        let held = |s: &&RosterSpan| as_of.is_some_and(|t| s.held_at(t));
+        for span in self.roster_spans.iter().filter(held) {
             if let Some(side) = self.side_of(span.registration_id) {
                 push(
                     EvidenceKey::Player(span.player_id),
@@ -732,8 +792,10 @@ mod tests {
                     player_id: None,
                 },
                 match_started_at: None,
-                match_completed_at: None,
-                match_scheduled_at: None,
+                // Roster evidence needs a time; the tests' match is
+                // scheduled before any of their maps.
+                match_scheduled_at: Some(at(20, 0)),
+                game_started_at: Vec::new(),
                 reservations: Vec::new(),
                 roster_spans: Vec::new(),
                 adhoc_members: Vec::new(),
@@ -791,7 +853,7 @@ mod tests {
         players: &[DemoSidePlayer],
         demo_at: Option<DateTime<Utc>>,
     ) -> DemoSideResolution {
-        resolve_demo_team_sides(players, &facts.evidence(demo_at))
+        resolve_demo_team_sides(players, &facts.evidence(demo_at, None))
     }
 
     #[test]
@@ -903,9 +965,27 @@ mod tests {
             r.rostered_on(&players[2], RegistrationSide::One),
             "rostered at the time"
         );
-        // ...and today's membership would not count him.
-        let today = resolve(&facts, &players, None);
-        assert!(!today.rostered_on(&players[2], RegistrationSide::One));
+        // Without the demo's date, the map's own start is the anchor, not
+        // the match's (later) start.
+        facts.match_started_at = Some(at(23, 30));
+        facts.game_started_at = vec![(1, at(21, 0)), (2, at(23, 30))];
+        let by_map = resolve_demo_team_sides(&players, &facts.evidence(None, Some(1)));
+        assert!(by_map.rostered_on(&players[2], RegistrationSide::One));
+        let map2 = resolve_demo_team_sides(&players, &facts.evidence(None, Some(2)));
+        assert!(
+            !map2.rostered_on(&players[2], RegistrationSide::One),
+            "gone by map 2"
+        );
+
+        // With no time at all, rosters say nothing (today's roster is not
+        // a stand-in for the roster at the time).
+        let mut timeless = facts.clone();
+        timeless.match_started_at = None;
+        timeless.match_scheduled_at = None;
+        timeless.game_started_at.clear();
+        let r = resolve_demo_team_sides(&players, &timeless.evidence(None, None));
+        assert!(!r.is_resolved(), "{}", r.summary());
+        assert!(!r.rostered_on(&players[0], RegistrationSide::One));
 
         // A player who joined side 2 only after the map is no evidence for it.
         let late = PlayerId::new();
@@ -1086,7 +1166,7 @@ mod tests {
         // A replacement that went live, with the sides listed the other way.
         let played = reservation(m.config(&["2"], &["1"]), false);
         facts.reservations = vec![cancelled, played];
-        let ev = facts.evidence(Some(at(21, 0)));
+        let ev = facts.evidence(Some(at(21, 0)), None);
         assert!(ev.contains(&SideEvidence {
             key: EvidenceKey::Steam("2".into()),
             side: RegistrationSide::One,
@@ -1102,7 +1182,7 @@ mod tests {
         let mut other = reservation(m.config(&["1"], &["2"]), false);
         other.uploaded_this_demo = true;
         facts.reservations.push(other);
-        let ev = facts.evidence(Some(at(21, 0)));
+        let ev = facts.evidence(Some(at(21, 0)), None);
         assert!(ev.contains(&SideEvidence {
             key: EvidenceKey::Steam("1".into()),
             side: RegistrationSide::One,
@@ -1122,7 +1202,7 @@ mod tests {
             }),
             true,
         )];
-        let ev = facts.evidence(None);
+        let ev = facts.evidence(None, None);
         assert_eq!(
             ev,
             vec![SideEvidence {
@@ -1131,5 +1211,53 @@ mod tests {
                 source: SideEvidenceSource::MatchConfig
             }]
         );
+    }
+
+    #[test]
+    fn one_players_evidence_does_not_decide_a_team() {
+        let m = Match::new();
+        let mut facts = m.facts();
+        let (a, b) = (PlayerId::new(), PlayerId::new());
+        // One declared row per label: weight > 0 against 0, but one player.
+        facts.declared = vec![
+            SidePlayer {
+                registration_id: m.reg1,
+                player_id: a,
+            },
+            SidePlayer {
+                registration_id: m.reg2,
+                player_id: b,
+            },
+        ];
+        let players = [
+            player("1", "X", Some(a)),
+            player("2", "X", None),
+            player("3", "Y", Some(b)),
+            player("4", "Y", None),
+        ];
+        let r = resolve(&facts, &players, None);
+        assert!(!r.is_resolved(), "{}", r.summary());
+        // The player's own evidence still places him when unresolved.
+        assert_eq!(
+            r.place(&players[0]),
+            Placement::OwnEvidence(RegistrationSide::One)
+        );
+    }
+
+    #[test]
+    fn a_large_team_needs_a_quarter_of_its_players_as_evidence() {
+        let tally = |players, side1_players| LabelTally {
+            label: "X".into(),
+            players,
+            players_with_evidence: side1_players,
+            side1_players,
+            side2_players: 0,
+            side1_weight: 8,
+            side2_weight: 0,
+        };
+        assert_eq!(tally(5, 2).decided_side(), Some(RegistrationSide::One));
+        assert_eq!(tally(5, 1).decided_side(), None, "minimum two players");
+        assert_eq!(tally(9, 2).decided_side(), None, "a quarter of 9 is 3");
+        assert_eq!(tally(9, 3).decided_side(), Some(RegistrationSide::One));
     }
 }

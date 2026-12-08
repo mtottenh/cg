@@ -20,8 +20,12 @@ pub struct MaterializeDemoLineup {
 
 /// The demo-derived lineup of one map for both sides of a match.
 ///
-/// Every side's `demo` rows for `game_number` are replaced together, so a
-/// player who moves side on a rebuild leaves no row behind on the old one.
+/// For a numbered map, every side's `demo` rows for `game_number` are
+/// replaced together, so a player who moves side on a rebuild leaves no row
+/// behind on the old one. For an unnumbered map (`None`: an auto-link whose
+/// map could not be told) rows are only ever added: several demos of one
+/// match can be unnumbered, and replacing would let each erase the others.
+/// Writers of one match are serialized.
 #[derive(Debug, Clone)]
 pub struct ReplaceDemoGameLineup {
     pub match_id: TournamentMatchId,
@@ -73,14 +77,10 @@ pub trait MatchLineupRepository: Send + Sync {
     /// one transaction (see [`ReplaceDemoGameLineup`]).
     async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError>;
 
-    /// Delete the match's `demo` rows whose `game_number` is not in `keep`
-    /// (`None` in `keep` keeps the NULL-numbered rows). Returns the rows
-    /// deleted.
-    async fn prune_demo_games(
-        &self,
-        match_id: TournamentMatchId,
-        keep: &[Option<i32>],
-    ) -> Result<u64, DomainError>;
+    /// Delete the match's `demo` rows of a map no current demo link stands
+    /// for (the links are read under the match's lineup lock, so a link
+    /// created meanwhile keeps its rows). Returns the rows deleted.
+    async fn prune_demo_games(&self, match_id: TournamentMatchId) -> Result<u64, DomainError>;
 
     /// List the players in the authoritative lineup for a match, filtered to a
     /// source (typically `Demo`). Used by eligibility enforcement (Phase D).

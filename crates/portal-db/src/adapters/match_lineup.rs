@@ -15,6 +15,24 @@ use portal_domain::repositories::match_lineup::{
     MatchLineupRepository, MaterializeDemoLineup, ReplaceDemoGameLineup,
 };
 
+/// Serialize writers of one match's demo lineup rows (map replaces, the
+/// rebuild's prune) for the rest of the transaction. Under READ COMMITTED,
+/// two replaces of one map could otherwise interleave their delete and
+/// inserts.
+async fn lock_match_demo_lineups(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    match_id: TournamentMatchId,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('match_demo_lineups:' || $1::text, 0))",
+    )
+    .bind(match_id.as_uuid())
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| DomainError::Internal(e.to_string()))?;
+    Ok(())
+}
+
 // =============================================================================
 // Type Conversions
 // =============================================================================
@@ -260,6 +278,7 @@ impl MatchLineupRepository for PgMatchLineupRepository {
             .begin()
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
+        lock_match_demo_lineups(&mut tx, cmd.match_id).await?;
 
         // Ensure a lineup container exists. A demo lands after the match is
         // played, so the container is locked (opponent-visible) on creation.
@@ -324,22 +343,28 @@ impl MatchLineupRepository for PgMatchLineupRepository {
     async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError> {
         let internal = |e: sqlx::Error| DomainError::Internal(e.to_string());
         let mut tx = self.pool.begin().await.map_err(internal)?;
+        lock_match_demo_lineups(&mut tx, cmd.match_id).await?;
 
-        // Every side's rows for this map go, not only the sides being
-        // written: a player who moved side, or a side left with nobody,
-        // must not keep a stale row.
-        sqlx::query(
-            r"DELETE FROM match_lineup_players mlp
-              USING match_lineups ml
-              WHERE ml.id = mlp.lineup_id AND ml.match_id = $1
-                AND mlp.source = 'demo'
-                AND mlp.game_number IS NOT DISTINCT FROM $2",
-        )
-        .bind(cmd.match_id.as_uuid())
-        .bind(cmd.game_number)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?;
+        // A numbered map is replaced for every side, not only the sides
+        // being written: a player who moved side, or a side left with
+        // nobody, must not keep a stale row. Unnumbered rows (`NULL`: an
+        // auto-link whose map is unknown) are never deleted here: several
+        // demos of one match can share `NULL`, and replacing would let each
+        // erase the others. They are only added to.
+        if cmd.game_number.is_some() {
+            sqlx::query(
+                r"DELETE FROM match_lineup_players mlp
+                  USING match_lineups ml
+                  WHERE ml.id = mlp.lineup_id AND ml.match_id = $1
+                    AND mlp.source = 'demo'
+                    AND mlp.game_number = $2",
+            )
+            .bind(cmd.match_id.as_uuid())
+            .bind(cmd.game_number)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        }
 
         for (registration_id, players) in &cmd.sides {
             if players.is_empty() {
@@ -363,12 +388,19 @@ impl MatchLineupRepository for PgMatchLineupRepository {
             .map_err(internal)?;
 
             for p in players {
+                // The unique key treats NULL game numbers as distinct, so an
+                // unnumbered row is skipped explicitly when already there.
                 sqlx::query(
                     r"
                     INSERT INTO match_lineup_players
                         (lineup_id, player_id, source, game_number, is_substitute,
                          was_rostered, participation_status)
-                    VALUES ($1, $2, 'demo', $3, $4, $5, $6)
+                    SELECT $1, $2, 'demo', $3, $4, $5, $6
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM match_lineup_players
+                        WHERE lineup_id = $1 AND player_id = $2 AND source = 'demo'
+                          AND game_number IS NOT DISTINCT FROM $3
+                    )
                     ON CONFLICT (lineup_id, player_id, game_number, source) DO NOTHING
                     ",
                 )
@@ -388,27 +420,28 @@ impl MatchLineupRepository for PgMatchLineupRepository {
         tx.commit().await.map_err(internal)
     }
 
-    async fn prune_demo_games(
-        &self,
-        match_id: TournamentMatchId,
-        keep: &[Option<i32>],
-    ) -> Result<u64, DomainError> {
-        let numbers: Vec<i32> = keep.iter().flatten().copied().collect();
-        let keep_null = keep.iter().any(Option::is_none);
+    async fn prune_demo_games(&self, match_id: TournamentMatchId) -> Result<u64, DomainError> {
+        let internal = |e: sqlx::Error| DomainError::Internal(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        lock_match_demo_lineups(&mut tx, match_id).await?;
+        // The links are read here, under the lock, so a link created while a
+        // rebuild ran is seen (and its rows kept).
         let result = sqlx::query(
             r"DELETE FROM match_lineup_players mlp
               USING match_lineups ml
               WHERE ml.id = mlp.lineup_id AND ml.match_id = $1
                 AND mlp.source = 'demo'
-                AND CASE WHEN mlp.game_number IS NULL THEN NOT $3
-                         ELSE NOT (mlp.game_number = ANY($2)) END",
+                AND NOT EXISTS (
+                    SELECT 1 FROM demo_match_links l
+                    WHERE l.match_id = ml.match_id
+                      AND l.game_number IS NOT DISTINCT FROM mlp.game_number
+                )",
         )
         .bind(match_id.as_uuid())
-        .bind(&numbers)
-        .bind(keep_null)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| DomainError::Internal(e.to_string()))?;
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(result.rows_affected())
     }
 

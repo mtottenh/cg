@@ -48,13 +48,8 @@ pub trait DemoLineupMaterializer: Send + Sync {
     ) -> Result<usize, DomainError>;
 
     /// Delete the match's demo lineup rows for maps no linked demo stands for
-    /// any more (`keep` is every linked demo's `game_number`). Returns the
-    /// rows deleted.
-    async fn prune_demo_lineups(
-        &self,
-        match_id: TournamentMatchId,
-        keep: &[Option<i32>],
-    ) -> Result<u64, DomainError>;
+    /// any more. Returns the rows deleted.
+    async fn prune_demo_lineups(&self, match_id: TournamentMatchId) -> Result<u64, DomainError>;
 }
 
 /// Minimum steam-ID-overlap confidence required to auto-link a demo.
@@ -184,8 +179,7 @@ where
         // removed (e.g. an auto-link's `game_number = NULL` rows once the
         // link got its map number) would otherwise credit their players too.
         let pruned = if let Some(materializer) = self.lineup_materializer.as_ref() {
-            let keep: Vec<Option<i32>> = links.iter().map(|l| l.game_number).collect();
-            materializer.prune_demo_lineups(match_id, &keep).await?
+            materializer.prune_demo_lineups(match_id).await?
         } else {
             0
         };
@@ -734,24 +728,41 @@ where
             return Ok(None);
         };
 
-        // Idempotent: tolerate an existing link (manual or from a prior pass).
-        if self
+        // Idempotent: tolerate an existing link (manual, a server upload's,
+        // or from a prior pass) and keep ITS map number. Materializing an
+        // existing numbered link as map NULL is what left a second,
+        // unnumbered copy of a map's lineup behind.
+        let game_number = if let Some(existing) = self
             .link_repo
             .find_by_demo_and_match(demo.id, candidate.match_id)
             .await?
-            .is_none()
         {
+            existing.game_number
+        } else {
+            // The map number, when the demo's map is played exactly once in
+            // the series and that game has no demo yet. Otherwise the link
+            // stays unnumbered (its lineup rows are then only ever added to,
+            // never replaced: see `ReplaceDemoGameLineup`).
+            let game_number = match demo.metadata.as_ref() {
+                Some(meta) => {
+                    self.link_repo
+                        .infer_game_number(candidate.match_id, demo.id, &meta.map_name)
+                        .await?
+                }
+                None => None,
+            };
             self.link_repo
                 .create(CreateDemoMatchLink {
                     demo_id: demo.id,
                     match_id: candidate.match_id,
-                    game_number: None,
+                    game_number,
                     link_type: DemoLinkType::AutoMatched,
                     confidence_score: Some(confidence),
                     linked_by_user_id: None,
                 })
                 .await?;
-        }
+            game_number
+        };
 
         // Stamp the demo's organization: the match's tournament, and its
         // league when set (keep any pre-existing league association).
@@ -762,8 +773,7 @@ where
             .await?;
 
         // Phase C: materialize the authoritative lineup (attribution untouched).
-        // Auto-links carry no game number (per-map linking is manual/admin).
-        self.materialize_lineup(&updated, candidate.match_id, None)
+        self.materialize_lineup(&updated, candidate.match_id, game_number)
             .await;
 
         info!(

@@ -310,7 +310,11 @@ where
         ) else {
             return Ok(0);
         };
-        let Some(resolution) = self.side_resolver.resolve(match_id, demo, players).await? else {
+        let Some(resolution) = self
+            .side_resolver
+            .resolve(match_id, demo, players, game_number)
+            .await?
+        else {
             return Ok(0);
         };
         if let Some(reason) = resolution.unresolved_reason() {
@@ -394,12 +398,8 @@ where
         Ok(placed)
     }
 
-    async fn prune_demo_lineups(
-        &self,
-        match_id: TournamentMatchId,
-        keep: &[Option<i32>],
-    ) -> Result<u64, DomainError> {
-        self.lineup_repo.prune_demo_games(match_id, keep).await
+    async fn prune_demo_lineups(&self, match_id: TournamentMatchId) -> Result<u64, DomainError> {
+        self.lineup_repo.prune_demo_games(match_id).await
     }
 }
 

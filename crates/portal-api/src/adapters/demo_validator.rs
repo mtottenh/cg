@@ -415,10 +415,21 @@ impl MatchDemoValidator for DemoValidatorAdapter {
             let demo = &link_data.demo;
             // Which participant each of the demo's teams is, from player
             // evidence (never from the demo's label order).
-            let sides = self
+            // A failure to load the evidence must not fail the completion
+            // saga's validation step: it degrades to "sides unknown" (ringers
+            // unsided, the score checked in either order).
+            let sides = match self
                 .side_resolver
-                .resolve(match_id, demo, &link_data.players)
-                .await?;
+                .resolve(match_id, demo, &link_data.players, link.game_number)
+                .await
+            {
+                Ok(sides) => sides,
+                Err(e) => {
+                    warn!(match_id = %match_id, demo_id = %demo.id, error = %e,
+                        "Demo validation: side evidence unavailable; treating the demo's sides as unknown");
+                    None
+                }
+            };
             if let Some(reason) = sides
                 .as_ref()
                 .and_then(DemoSideResolution::unresolved_reason)
@@ -675,7 +686,9 @@ mod tests {
         let players = vec![
             // Registered (has an account) -> recognised, not a ringer.
             demo_player("111", "Alpha", Some(PlayerId::new())),
+            demo_player("112", "Alpha", Some(PlayerId::new())),
             demo_player("444", "Bravo", Some(PlayerId::new())),
+            demo_player("445", "Bravo", Some(PlayerId::new())),
             // Unregistered on Alpha -> ringer, side 2.
             demo_player("222", "Alpha", None),
             // Unregistered on Bravo -> ringer, side 1.
@@ -685,7 +698,9 @@ mod tests {
             &players,
             &[
                 config_evidence("111", RegistrationSide::Two),
+                config_evidence("112", RegistrationSide::Two),
                 config_evidence("444", RegistrationSide::One),
+                config_evidence("445", RegistrationSide::One),
             ],
         );
         assert!(sides.is_resolved(), "{}", sides.summary());
@@ -725,7 +740,9 @@ mod tests {
     fn the_demo_score_is_oriented_by_the_resolved_sides() {
         let players = vec![
             demo_player("1", "team_1", None),
+            demo_player("3", "team_1", None),
             demo_player("2", "team_2", None),
+            demo_player("4", "team_2", None),
         ];
         let meta = ParsedDemoMetadata {
             map_name: "de_dust2".into(),
@@ -742,7 +759,9 @@ mod tests {
             &players,
             &[
                 config_evidence("1", RegistrationSide::Two),
+                config_evidence("3", RegistrationSide::Two),
                 config_evidence("2", RegistrationSide::One),
+                config_evidence("4", RegistrationSide::One),
             ],
         );
         assert_eq!(oriented_demo_score(&meta, Some(&sides)), Some((7, 13)));

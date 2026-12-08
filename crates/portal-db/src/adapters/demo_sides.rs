@@ -33,7 +33,6 @@ struct MatchSidesRow {
     participant1_player_id: Option<Uuid>,
     participant2_player_id: Option<Uuid>,
     started_at: Option<DateTime<Utc>>,
-    completed_at: Option<DateTime<Utc>>,
     scheduled_at: Option<DateTime<Utc>>,
 }
 
@@ -103,7 +102,7 @@ impl DemoSideEvidenceRepository for PgDemoSideEvidenceRepository {
             SELECT m.participant1_registration_id, m.participant2_registration_id,
                    r1.player_id AS participant1_player_id,
                    r2.player_id AS participant2_player_id,
-                   m.started_at, m.completed_at, m.scheduled_at
+                   m.started_at, m.scheduled_at
             FROM tournament_matches m
             LEFT JOIN tournament_registrations r1 ON r1.id = m.participant1_registration_id
             LEFT JOIN tournament_registrations r2 ON r2.id = m.participant2_registration_id
@@ -141,6 +140,17 @@ impl DemoSideEvidenceRepository for PgDemoSideEvidenceRepository {
         )
         .bind(match_id.as_uuid())
         .bind(demo_id.map(|d| d.as_uuid()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+
+        // When each map went live (stamped from MatchZy's per-map
+        // `going_live`): the time anchor for a demo without a date.
+        let game_started_at: Vec<(i32, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT game_number, started_at FROM tournament_match_games \
+             WHERE match_id = $1 AND started_at IS NOT NULL",
+        )
+        .bind(match_id.as_uuid())
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
@@ -217,8 +227,8 @@ impl DemoSideEvidenceRepository for PgDemoSideEvidenceRepository {
                 player_id: m.participant2_player_id.map(PlayerId::from),
             },
             match_started_at: m.started_at,
-            match_completed_at: m.completed_at,
             match_scheduled_at: m.scheduled_at,
+            game_started_at,
             reservations: reservations
                 .into_iter()
                 .map(|r| ReservationRosterFact {

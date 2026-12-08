@@ -148,6 +148,18 @@ pub trait DemoMatchLinkRepository: Send + Sync {
         match_id: TournamentMatchId,
     ) -> Result<Vec<DemoMatchLink>, DomainError>;
 
+    /// The map number of `match_id` a demo of `map_name` stands for, when
+    /// that is unambiguous: exactly one of the match's games is on that map
+    /// (case-insensitive) and no other demo is linked to that game yet.
+    /// `None` otherwise (e.g. the same map played twice, or a workshop map
+    /// whose demo name differs from the pool id).
+    async fn infer_game_number(
+        &self,
+        match_id: TournamentMatchId,
+        demo_id: DemoId,
+        map_name: &str,
+    ) -> Result<Option<i32>, DomainError>;
+
     /// Links whose demo has players resolved to accounts but whose match has
     /// no demo-derived lineup rows for the link's game number yet, oldest
     /// first. Feeds the lineup backfill.

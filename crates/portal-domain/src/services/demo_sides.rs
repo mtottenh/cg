@@ -33,6 +33,8 @@ impl<R: DemoSideEvidenceRepository> DemoSideResolver<R> {
     }
 
     /// Map `demo`'s teams (its `players`' labels) to `match_id`'s sides.
+    /// `game_number` is the map the demo stands for, when known (it anchors
+    /// roster membership in time when the demo carries no date).
     ///
     /// `None` when the match has no two participants to map to.
     pub async fn resolve(
@@ -40,11 +42,12 @@ impl<R: DemoSideEvidenceRepository> DemoSideResolver<R> {
         match_id: TournamentMatchId,
         demo: &Demo,
         players: &[DemoPlayer],
+        game_number: Option<i32>,
     ) -> Result<Option<DemoSideResolution>, DomainError> {
         let Some(facts) = self.repo.load_facts(match_id, Some(demo.id)).await? else {
             return Ok(None);
         };
-        Ok(Some(resolve_with_facts(&facts, demo, players)))
+        Ok(Some(resolve_with_facts(&facts, demo, players, game_number)))
     }
 }
 
@@ -57,6 +60,7 @@ pub fn resolve_with_facts(
     facts: &DemoSideFacts,
     demo: &Demo,
     players: &[DemoPlayer],
+    game_number: Option<i32>,
 ) -> DemoSideResolution {
     let demo_at = demo.metadata.as_ref().and_then(|m| m.match_date);
     let counted: Vec<DemoSidePlayer> = players
@@ -64,7 +68,7 @@ pub fn resolve_with_facts(
         .filter(|p| !p.stats.played_no_rounds())
         .map(demo_side_player)
         .collect();
-    resolve_demo_team_sides(&counted, &facts.evidence(demo_at))
+    resolve_demo_team_sides(&counted, &facts.evidence(demo_at, game_number))
 }
 
 /// The resolver's view of a demo player.

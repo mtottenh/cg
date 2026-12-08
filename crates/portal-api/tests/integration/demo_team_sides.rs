@@ -681,3 +681,267 @@ async fn test_validator_reports_an_unknown_side_when_unresolved() {
         );
     }
 }
+
+/// The validator never fails the completion saga over missing side
+/// evidence: an evidence query error degrades to "sides unknown".
+#[tokio::test]
+async fn test_validator_survives_an_evidence_failure() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (tid, mid, _, _) = create_tournament_with_matches(&app, "dts-validator-broken").await;
+    let (p1, p2) = sides(&app, &mid).await;
+    let s1 = steams("21", 2);
+    let s2 = steams("22", 2);
+    played_reservation(&app, &state, &tid, &mid, config(p1, &s1, p2, &s2)).await;
+    let ps = vec![
+        (s2[0].clone(), "team_1", None),
+        (s2[1].clone(), "team_1", None),
+        (s1[0].clone(), "team_2", None),
+        (s1[1].clone(), "team_2", None),
+    ];
+    let d = demo(
+        &app,
+        "dts_val_broken.dem",
+        Utc::now(),
+        ("team_1", 13),
+        ("team_2", 7),
+        &ps,
+    )
+    .await;
+    link(&state, d, &mid, Some(1)).await;
+    // Break one of the evidence queries.
+    sqlx::query("ALTER TABLE league_team_members RENAME TO league_team_members_gone")
+        .execute(app.pool())
+        .await
+        .unwrap();
+    let c = claim(&app, &mid, p1, (13, 7)).await;
+    let outcomes = validator(&state)
+        .validate_match_demos(mid.parse().unwrap(), c.into())
+        .await
+        .expect("an evidence failure must not fail validation");
+    let o = &outcomes[0];
+    assert!(o.validation.is_valid, "either-order score check: {o:?}");
+    assert!(
+        o.unrecognized_players
+            .iter()
+            .all(|u| u.team_side == TeamSide::Unknown),
+        "{o:?}"
+    );
+}
+
+/// Save a demo's stats the way the pipeline does, auto-linking it.
+async fn ingest(
+    state: &AppState,
+    app: &TestApp,
+    file: &str,
+    map: &str,
+    at: DateTime<Utc>,
+    players: &[(String, &str)],
+) -> Uuid {
+    let game_id = get_game_id(app.pool(), "cs2").await;
+    let demo = DemoBuilder::new()
+        .game_id(game_id)
+        .file_name(file)
+        .build_persisted(app.pool())
+        .await;
+    let stats = portal_domain::entities::DemoPlayerStats {
+        kills: 10,
+        deaths: 5,
+        assists: 2,
+        damage: 1500,
+        adr: 90.0,
+        headshot_kills: 4,
+        hs_percentage: 40.0,
+        rounds_played: None,
+    };
+    let summaries: serde_json::Map<String, Value> = players
+        .iter()
+        .map(|(s, _)| (s.clone(), json!({})))
+        .collect();
+    state
+        .demo_service
+        .save_demo_stats(
+            portal_core::DemoId::from(demo.id),
+            portal_domain::entities::ParsedDemoMetadata {
+                map_name: map.to_string(),
+                match_date: Some(at),
+                team1_name: "team_1".to_string(),
+                team2_name: "team_2".to_string(),
+                team1_score: 13,
+                team2_score: 4,
+                total_rounds: 17,
+                duration_seconds: None,
+            },
+            json!({ "match_date": at.to_rfc3339(), "player_summaries": summaries }),
+            players
+                .iter()
+                .map(|(steam, label)| portal_domain::services::DemoPlayerInput {
+                    steam_id: steam.clone(),
+                    player_name: format!("p{steam}"),
+                    team_name: Some((*label).to_string()),
+                    stats: stats.clone(),
+                })
+                .collect(),
+            true,
+        )
+        .await
+        .expect("save stats");
+    demo.id
+}
+
+/// A team match whose two rosters of six have Steam IDs, scheduled at `at`.
+/// Returns (match, p1, p2, p1 roster, p2 roster) with rosters as
+/// `(player, steam)`.
+#[allow(clippy::type_complexity)]
+async fn scheduled_team_match(
+    app: &TestApp,
+    slug: &str,
+    at: DateTime<Utc>,
+) -> (String, Uuid, Uuid, Vec<(Uuid, String)>, Vec<(Uuid, String)>) {
+    let (tid, mid, _, _) = create_tournament_with_matches(app, slug).await;
+    let (p1, p2) = sides(app, &mid).await;
+    let mut rosters = Vec::new();
+    for (side, reg) in [(1, p1), (2, p2)] {
+        let members = players(app, &format!("{slug}_{side}"), 6).await;
+        let ts = team_season(app, &members).await;
+        make_team_registration(app, reg, ts).await;
+        let mut roster = Vec::new();
+        for (i, m) in members.iter().enumerate() {
+            let steam = 76_561_198_100_000_000_i64 + i64::from(side) * 100 + i as i64;
+            sqlx::query("UPDATE players SET steam_id_64 = $2 WHERE id = $1")
+                .bind(m)
+                .bind(steam)
+                .execute(app.pool())
+                .await
+                .unwrap();
+            set_seat(app, ts, *m, at - Duration::days(30), None).await;
+            roster.push((*m, steam.to_string()));
+        }
+        rosters.push(roster);
+    }
+    app.post_json(
+        &format!("/v1/admin/tournaments/{tid}/matches/{mid}/schedule"),
+        &json!({ "scheduled_at": at.to_rfc3339() }),
+    )
+    .await
+    .assert_status(axum::http::StatusCode::OK);
+    let r2 = rosters.pop().unwrap();
+    let r1 = rosters.pop().unwrap();
+    (mid, p1, p2, r1, r2)
+}
+
+/// Map k's players: two of each roster, a different pair per map.
+fn map_players(
+    r1: &[(Uuid, String)],
+    r2: &[(Uuid, String)],
+    k: usize,
+) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for i in [2 * k, 2 * k + 1] {
+        out.push((r1[i].1.clone(), "team_2"));
+        out.push((r2[i].1.clone(), "team_1"));
+    }
+    out
+}
+
+async fn link_numbers(app: &TestApp, match_id: &str) -> Vec<Option<i32>> {
+    sqlx::query_scalar(
+        "SELECT game_number FROM demo_match_links WHERE match_id = $1::uuid ORDER BY game_number",
+    )
+    .bind(match_id)
+    .fetch_all(app.pool())
+    .await
+    .unwrap()
+}
+
+/// Three demos of one match auto-linked with no map number: each map's
+/// lineup is added to, never replaced by the next, and a rebuild keeps all
+/// of them.
+#[tokio::test]
+async fn test_unnumbered_auto_links_do_not_erase_each_other() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-unnum", at).await;
+    for k in 0..3 {
+        ingest(
+            &state,
+            &app,
+            &format!("dts_unnum_{k}.dem"),
+            "de_dust2",
+            at + Duration::minutes(50 * k as i64),
+            &map_players(&r1, &r2, k),
+        )
+        .await;
+    }
+    assert_eq!(link_numbers(&app, &mid).await, vec![None, None, None]);
+
+    let check = |rows: Vec<(Uuid, Uuid, Option<i32>, bool, bool)>| {
+        assert_eq!(rows.len(), 12, "every player of every map: {rows:?}");
+        for (p, _) in &r1 {
+            assert!(
+                rows.iter().any(|r| r.1 == *p && r.0 == p1),
+                "{p} on p1: {rows:?}"
+            );
+        }
+        for (p, _) in &r2 {
+            assert!(
+                rows.iter().any(|r| r.1 == *p && r.0 == p2),
+                "{p} on p2: {rows:?}"
+            );
+        }
+    };
+    check(demo_rows(&app, &mid).await);
+    state
+        .demo_service
+        .rebuild_match_lineups(mid.parse().unwrap())
+        .await
+        .expect("rebuild");
+    check(demo_rows(&app, &mid).await);
+}
+
+/// When the series' maps are known, an auto-linked demo takes the map
+/// number of the one game on its map.
+#[tokio::test]
+async fn test_auto_link_takes_the_map_number_from_the_series() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, _p1, _p2, r1, r2) = scheduled_team_match(&app, "dts-num", at).await;
+    for (n, map) in [(1, "de_dust2"), (2, "de_ancient"), (3, "de_nuke")] {
+        sqlx::query(
+            "INSERT INTO tournament_match_games (match_id, game_number, map_id) VALUES ($1::uuid, $2, $3)",
+        )
+        .bind(&mid)
+        .bind(n)
+        .bind(map)
+        .execute(app.pool())
+        .await
+        .unwrap();
+    }
+    // Ingested out of order, with the map name cased differently.
+    for (k, map) in [(2, "DE_NUKE"), (0, "de_dust2"), (1, "de_ancient")] {
+        ingest(
+            &state,
+            &app,
+            &format!("dts_num_{k}.dem"),
+            map,
+            at + Duration::minutes(50 * k as i64),
+            &map_players(&r1, &r2, k),
+        )
+        .await;
+    }
+    assert_eq!(
+        link_numbers(&app, &mid).await,
+        vec![Some(1), Some(2), Some(3)]
+    );
+    let rows = demo_rows(&app, &mid).await;
+    assert_eq!(rows.len(), 12, "{rows:?}");
+    for game in 1..=3 {
+        assert_eq!(
+            rows.iter().filter(|r| r.2 == Some(game)).count(),
+            4,
+            "{rows:?}"
+        );
+    }
+}

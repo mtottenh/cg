@@ -595,6 +595,47 @@ impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
         rows.into_iter().map(link_row_to_domain).collect()
     }
 
+    async fn infer_game_number(
+        &self,
+        match_id: TournamentMatchId,
+        demo_id: DemoId,
+        map_name: &str,
+    ) -> Result<Option<i32>, DomainError> {
+        let games: Vec<i32> = sqlx::query_scalar(
+            r"
+            SELECT g.game_number FROM tournament_match_games g
+            WHERE g.match_id = $1
+              AND lower(btrim(g.map_id)) = lower(btrim($3))
+              AND btrim($3) <> ''
+              AND NOT EXISTS (
+                  SELECT 1 FROM demo_match_links l
+                  WHERE l.match_id = g.match_id AND l.game_number = g.game_number
+                    AND l.demo_id <> $2
+              )
+            ",
+        )
+        .bind(match_id.as_uuid())
+        .bind(demo_id.as_uuid())
+        .bind(map_name)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::internal(format!("Failed to infer the map number: {e}")))?;
+        // The map must also be played only once in the series.
+        let same_map_games: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM tournament_match_games \
+             WHERE match_id = $1 AND lower(btrim(map_id)) = lower(btrim($2))",
+        )
+        .bind(match_id.as_uuid())
+        .bind(map_name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DomainError::internal(format!("Failed to infer the map number: {e}")))?;
+        Ok(match games[..] {
+            [game] if same_map_games == 1 => Some(game),
+            _ => None,
+        })
+    }
+
     async fn find_missing_demo_lineup(
         &self,
         limit: i64,

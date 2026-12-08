@@ -8,6 +8,7 @@ pub mod availability;
 pub mod award;
 pub mod ban;
 pub mod demo;
+pub mod demo_sides;
 pub mod demo_upload;
 pub mod demo_validation;
 pub mod discovered_match;

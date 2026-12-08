@@ -15,9 +15,11 @@ pub struct UnrecognizedPlayerResponse {
     pub steam_id: String,
     /// In-game player name.
     pub player_name: String,
-    /// Team side in demo (e.g., "CT", "T").
+    /// The participant the player played for: `team1`, `team2`, or
+    /// `unknown` when the demo's teams could not be mapped to the
+    /// participants.
     pub team_side: String,
-    /// Registration side (1 or 2).
+    /// Registration side: 1 or 2, or 0 when unknown.
     pub registration_side: i32,
 }
 

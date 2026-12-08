@@ -11,7 +11,9 @@ use portal_core::{
 use portal_domain::entities::match_lineup::{
     DeclareLineupCommand, MatchLineup, MatchLineupPlayer, MatchLineupWithPlayers,
 };
-use portal_domain::repositories::match_lineup::{MatchLineupRepository, MaterializeDemoLineup};
+use portal_domain::repositories::match_lineup::{
+    MatchLineupRepository, MaterializeDemoLineup, ReplaceDemoGameLineup,
+};
 
 // =============================================================================
 // Type Conversions
@@ -317,6 +319,97 @@ impl MatchLineupRepository for PgMatchLineupRepository {
             .map_err(|e| DomainError::Internal(e.to_string()))?;
 
         Ok(MatchLineup::from(lineup))
+    }
+
+    async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError> {
+        let internal = |e: sqlx::Error| DomainError::Internal(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+
+        // Every side's rows for this map go, not only the sides being
+        // written: a player who moved side, or a side left with nobody,
+        // must not keep a stale row.
+        sqlx::query(
+            r"DELETE FROM match_lineup_players mlp
+              USING match_lineups ml
+              WHERE ml.id = mlp.lineup_id AND ml.match_id = $1
+                AND mlp.source = 'demo'
+                AND mlp.game_number IS NOT DISTINCT FROM $2",
+        )
+        .bind(cmd.match_id.as_uuid())
+        .bind(cmd.game_number)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+
+        for (registration_id, players) in &cmd.sides {
+            if players.is_empty() {
+                continue;
+            }
+            // A demo lands after the match is played, so a new container is
+            // locked (opponent-visible) on creation.
+            let lineup_id: uuid::Uuid = sqlx::query_scalar(
+                r"
+                INSERT INTO match_lineups (match_id, registration_id, status, locked_at, updated_at)
+                VALUES ($1, $2, 'locked', NOW(), NOW())
+                ON CONFLICT (match_id, registration_id) DO UPDATE
+                SET updated_at = NOW()
+                RETURNING id
+                ",
+            )
+            .bind(cmd.match_id.as_uuid())
+            .bind(registration_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+
+            for p in players {
+                sqlx::query(
+                    r"
+                    INSERT INTO match_lineup_players
+                        (lineup_id, player_id, source, game_number, is_substitute,
+                         was_rostered, participation_status)
+                    VALUES ($1, $2, 'demo', $3, $4, $5, $6)
+                    ON CONFLICT (lineup_id, player_id, game_number, source) DO NOTHING
+                    ",
+                )
+                .bind(lineup_id)
+                .bind(p.player_id.as_uuid())
+                .bind(cmd.game_number)
+                // Authoritative: a demo player not on the roster is a substitute.
+                .bind(!p.was_rostered)
+                .bind(p.was_rostered)
+                .bind(p.participation_status.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            }
+        }
+
+        tx.commit().await.map_err(internal)
+    }
+
+    async fn prune_demo_games(
+        &self,
+        match_id: TournamentMatchId,
+        keep: &[Option<i32>],
+    ) -> Result<u64, DomainError> {
+        let numbers: Vec<i32> = keep.iter().flatten().copied().collect();
+        let keep_null = keep.iter().any(Option::is_none);
+        let result = sqlx::query(
+            r"DELETE FROM match_lineup_players mlp
+              USING match_lineups ml
+              WHERE ml.id = mlp.lineup_id AND ml.match_id = $1
+                AND mlp.source = 'demo'
+                AND CASE WHEN mlp.game_number IS NULL THEN NOT $3
+                         ELSE NOT (mlp.game_number = ANY($2)) END",
+        )
+        .bind(match_id.as_uuid())
+        .bind(&numbers)
+        .bind(keep_null)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Internal(e.to_string()))?;
+        Ok(result.rows_affected())
     }
 
     async fn distinct_participants(

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod award;
 pub mod ban;
 pub mod demo;
+pub mod demo_sides;
 pub mod discovered_match;
 pub mod eligibility;
 pub mod eligibility_service;
@@ -25,9 +26,9 @@ pub use audit::{AuditService, ChangeContext, ChangeDetector, FieldChange};
 pub use award::{AwardService, CreateCustomAwardCommand, competition_ranks};
 pub use ban::BanService;
 pub use demo::{
-    CatalogResult, DemoLineupMaterializer, DemoPlayerInput, DemoResolvedPlayer, DemoService,
-    ProcessUnlinkedResult,
+    CatalogResult, DemoLineupMaterializer, DemoPlayerInput, DemoService, ProcessUnlinkedResult,
 };
+pub use demo_sides::DemoSideResolver;
 pub use discovered_match::DiscoveredMatchService;
 pub use eligibility_service::EligibilityService;
 pub use league::LeagueService;

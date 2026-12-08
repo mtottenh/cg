@@ -9,6 +9,7 @@ mod availability;
 mod award;
 mod ban;
 mod demo;
+mod demo_sides;
 mod demo_stats;
 mod demo_upload;
 mod discovered_match;
@@ -45,6 +46,7 @@ pub use availability::{
 pub use award::PgAwardRepository;
 pub use ban::PgBanRepository;
 pub use demo::{PgDemoMatchLinkRepository, PgDemoPlayerRepository, PgDemoRepository};
+pub use demo_sides::PgDemoSideEvidenceRepository;
 pub use demo_stats::PgDemoPlayerStatsRepository;
 pub use demo_upload::PgDemoUploadAttemptRepository;
 pub use discovered_match::PgDiscoveredMatchRepository;

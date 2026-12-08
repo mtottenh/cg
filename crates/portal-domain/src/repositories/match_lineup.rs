@@ -18,6 +18,19 @@ pub struct MaterializeDemoLineup {
     pub players: Vec<LineupPlayerInput>,
 }
 
+/// The demo-derived lineup of one map for both sides of a match.
+///
+/// Every side's `demo` rows for `game_number` are replaced together, so a
+/// player who moves side on a rebuild leaves no row behind on the old one.
+#[derive(Debug, Clone)]
+pub struct ReplaceDemoGameLineup {
+    pub match_id: TournamentMatchId,
+    pub game_number: Option<i32>,
+    /// Each side's players. A side with none gets no rows (and no lineup
+    /// container is created for it).
+    pub sides: Vec<(TournamentRegistrationId, Vec<LineupPlayerInput>)>,
+}
+
 /// Repository trait for match lineup persistence.
 #[async_trait]
 pub trait MatchLineupRepository: Send + Sync {
@@ -55,6 +68,19 @@ pub trait MatchLineupRepository: Send + Sync {
         &self,
         cmd: MaterializeDemoLineup,
     ) -> Result<MatchLineup, DomainError>;
+
+    /// Replace one map's demo-derived rows for every side of the match, in
+    /// one transaction (see [`ReplaceDemoGameLineup`]).
+    async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError>;
+
+    /// Delete the match's `demo` rows whose `game_number` is not in `keep`
+    /// (`None` in `keep` keeps the NULL-numbered rows). Returns the rows
+    /// deleted.
+    async fn prune_demo_games(
+        &self,
+        match_id: TournamentMatchId,
+        keep: &[Option<i32>],
+    ) -> Result<u64, DomainError>;
 
     /// List the players in the authoritative lineup for a match, filtered to a
     /// source (typically `Demo`). Used by eligibility enforcement (Phase D).

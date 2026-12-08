@@ -24,16 +24,6 @@ use crate::repositories::demo::{
 };
 use crate::repositories::tournament::{MatchLinkCandidate, TournamentMatchRepository};
 
-/// A demo player that resolved to a registered account, tagged with the demo's
-/// team name so the materializer can assign it to the right registration side.
-#[derive(Debug, Clone)]
-pub struct DemoResolvedPlayer {
-    /// The resolved registered player.
-    pub player_id: PlayerId,
-    /// The demo's team name for this player (used for side inference).
-    pub demo_team_name: Option<String>,
-}
-
 /// Materializes the authoritative, demo-derived lineup for a match (Phase C).
 ///
 /// Implemented by `LineupService` and injected into `DemoService` so that when a
@@ -44,17 +34,27 @@ pub struct DemoResolvedPlayer {
 /// validator).
 #[async_trait::async_trait]
 pub trait DemoLineupMaterializer: Send + Sync {
-    /// Build the demo lineup for `match_id` / `game_number` from the resolved
-    /// players. `demo_team1_name`/`demo_team2_name` are the demo's team names,
-    /// used to assign non-rostered (substitute) players to a side.
+    /// Build the demo lineup for `match_id` / `game_number` from `demo` and
+    /// all of its `players` (registered or not: the side of each demo team is
+    /// resolved from player evidence, which unregistered Steam IDs can carry
+    /// too). Replaces the map's demo rows for both sides. Returns how many
+    /// players were placed.
     async fn materialize_from_demo(
         &self,
         match_id: TournamentMatchId,
         game_number: Option<i32>,
-        demo_team1_name: Option<String>,
-        demo_team2_name: Option<String>,
-        players: Vec<DemoResolvedPlayer>,
-    ) -> Result<(), DomainError>;
+        demo: &Demo,
+        players: &[DemoPlayer],
+    ) -> Result<usize, DomainError>;
+
+    /// Delete the match's demo lineup rows for maps no linked demo stands for
+    /// any more (`keep` is every linked demo's `game_number`). Returns the
+    /// rows deleted.
+    async fn prune_demo_lineups(
+        &self,
+        match_id: TournamentMatchId,
+        keep: &[Option<i32>],
+    ) -> Result<u64, DomainError>;
 }
 
 /// Minimum steam-ID-overlap confidence required to auto-link a demo.
@@ -143,33 +143,15 @@ where
                 return 0;
             }
         };
-        // A player the demo shows in no live round (warmup only) did not play
-        // the map, so gets no lineup slot. Unknown rounds (older stats JSON)
-        // keep the player.
-        let resolved: Vec<DemoResolvedPlayer> = players
-            .into_iter()
-            .filter(|p| !p.stats.played_no_rounds())
-            .filter_map(|p| {
-                p.player_id.map(|player_id| DemoResolvedPlayer {
-                    player_id,
-                    demo_team_name: p.team_name,
-                })
-            })
-            .collect();
-
-        let (t1, t2) = demo.metadata.as_ref().map_or((None, None), |m| {
-            (Some(m.team1_name.clone()), Some(m.team2_name.clone()))
-        });
-
-        let count = resolved.len();
-        if count == 0 {
+        // Nothing to place until a player resolves to an account.
+        if !players.iter().any(|p| p.player_id.is_some()) {
             return 0;
         }
         match materializer
-            .materialize_from_demo(match_id, game_number, t1, t2, resolved)
+            .materialize_from_demo(match_id, game_number, demo, &players)
             .await
         {
-            Ok(()) => count,
+            Ok(placed) => placed,
             Err(e) => {
                 warn!(demo_id = %demo.id, match_id = %match_id, error = %e, "Lineup materialization failed");
                 0
@@ -185,7 +167,8 @@ where
     ) -> Result<(usize, usize), DomainError> {
         let mut maps = 0;
         let mut players = 0;
-        for link in self.link_repo.find_by_match(match_id).await? {
+        let links = self.link_repo.find_by_match(match_id).await?;
+        for link in &links {
             let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
                 continue;
             };
@@ -197,7 +180,16 @@ where
                 players += n;
             }
         }
-        info!(match_id = %match_id, maps, players, "Rebuilt demo lineups for match");
+        // Rows left behind by a link that has since been renumbered or
+        // removed (e.g. an auto-link's `game_number = NULL` rows once the
+        // link got its map number) would otherwise credit their players too.
+        let pruned = if let Some(materializer) = self.lineup_materializer.as_ref() {
+            let keep: Vec<Option<i32>> = links.iter().map(|l| l.game_number).collect();
+            materializer.prune_demo_lineups(match_id, &keep).await?
+        } else {
+            0
+        };
+        info!(match_id = %match_id, maps, players, pruned, "Rebuilt demo lineups for match");
         Ok((maps, players))
     }
 

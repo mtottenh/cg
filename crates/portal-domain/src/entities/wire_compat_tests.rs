@@ -38,7 +38,7 @@ fn ban_ban_type_display_matches_serde() {
 #[test]
 fn demo_validation_team_side_display_matches_serde() {
     use crate::entities::demo_validation::TeamSide::*;
-    for v in [Team1, Team2] {
+    for v in [Team1, Team2, Unknown] {
         assert_eq!(
             serde_json::Value::String(v.to_string()),
             serde_json::to_value(v).unwrap(),

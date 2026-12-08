@@ -33,9 +33,9 @@ use portal_db::{
     PgAdminServerCommandRepository, PgAgentCertRepository, PgApiKeyRepository,
     PgAvailabilityOverrideRepository, PgAvailabilityWindowRepository, PgAwardRepository,
     PgBanRepository, PgDemoMatchLinkRepository, PgDemoPlayerRepository,
-    PgDemoPlayerStatsRepository, PgDemoRepository, PgDemoUploadAttemptRepository,
-    PgDiscoveredMatchRepository, PgDisputeMessageRepository, PgDisputeRepository,
-    PgEntityChangeRepository, PgEvidenceRepository, PgForfeitRecordRepository,
+    PgDemoPlayerStatsRepository, PgDemoRepository, PgDemoSideEvidenceRepository,
+    PgDemoUploadAttemptRepository, PgDiscoveredMatchRepository, PgDisputeMessageRepository,
+    PgDisputeRepository, PgEntityChangeRepository, PgEvidenceRepository, PgForfeitRecordRepository,
     PgGameServerRepository, PgLeagueInvitationRepository, PgLeagueMemberRepository,
     PgLeagueRepository, PgLeagueSeasonParticipantRepository, PgLeagueSeasonRepository,
     PgLeagueTeamInvitationRepository, PgLeagueTeamMemberRepository, PgLeagueTeamRepository,
@@ -137,6 +137,7 @@ pub type AppLineupService = LineupService<
     PgTournamentMatchRepository,
     PgTournamentRegistrationRepository,
     PgLeagueTeamMemberRepository,
+    PgDemoSideEvidenceRepository,
 >;
 pub type AppSchedulingService = SchedulingService<
     PgScheduleProposalRepository,
@@ -720,11 +721,13 @@ impl AppState {
         );
 
         let match_lineup_repo = Arc::new(PgMatchLineupRepository::new(db_pool.clone()));
+        let demo_side_evidence_repo = Arc::new(PgDemoSideEvidenceRepository::new(db_pool.clone()));
         let lineup_service = LineupService::new(
             Arc::clone(&match_lineup_repo),
             Arc::clone(&tournament_match_repo),
             Arc::clone(&tournament_registration_repo),
             Arc::clone(&league_team_member_repo),
+            Arc::clone(&demo_side_evidence_repo),
         );
 
         let schedule_proposal_repo = Arc::new(PgScheduleProposalRepository::new(db_pool.clone()));
@@ -1043,6 +1046,7 @@ impl AppState {
             Arc::clone(&tournament_repo),
             Arc::clone(&tournament_registration_repo),
             Arc::clone(&league_team_member_repo),
+            Arc::clone(&demo_side_evidence_repo),
             eligibility_service.clone(),
         ));
         let review_creator_adapter =

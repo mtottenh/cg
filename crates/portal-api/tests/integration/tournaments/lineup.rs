@@ -299,6 +299,7 @@ async fn test_materialize_demo_lineup_tags_substitute() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
 
     let match_uuid: portal_core::TournamentMatchId = match_id.parse().unwrap();
@@ -445,6 +446,7 @@ async fn test_registered_players_keep_attribution() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let demo_service = portal_domain::services::DemoService::new(
         Arc::new(portal_db::PgDemoRepository::new(pool.clone())),
@@ -541,6 +543,7 @@ async fn test_participation_credited_from_lineup() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let match_tid: portal_core::TournamentMatchId = match_id.parse().unwrap();
     let reg1_tid: portal_core::TournamentRegistrationId = reg1.parse().unwrap();
@@ -646,6 +649,7 @@ async fn materialize(
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     svc.materialize_demo_lineup(
         match_id.parse().unwrap(),
@@ -944,6 +948,7 @@ async fn test_participation_credited_from_declared_lineup_when_no_demo() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let match_tid: portal_core::TournamentMatchId = match_id.parse().unwrap();
     let reg1_tid: portal_core::TournamentRegistrationId = reg1.parse().unwrap();
@@ -1039,6 +1044,7 @@ async fn test_demo_lineup_outranks_a_stale_declared_lineup() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let match_tid: portal_core::TournamentMatchId = match_id.parse().unwrap();
     let reg1_tid: portal_core::TournamentRegistrationId = reg1.parse().unwrap();
@@ -1148,6 +1154,7 @@ async fn test_lineup_rows_carry_player_names() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     service
         .materialize_demo_lineup(

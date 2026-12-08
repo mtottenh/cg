@@ -9,6 +9,7 @@ pub mod availability;
 pub mod award;
 pub mod ban;
 pub mod demo;
+pub mod demo_sides;
 pub mod demo_stats;
 pub mod demo_upload;
 pub mod discovered_match;
@@ -52,6 +53,7 @@ pub use demo::{
     CreateDemo, CreateDemoMatchLink, CreateDemoPlayer, DemoMatchLinkRepository,
     DemoMatchLinkWithData, DemoPlayerRepository, DemoRepository,
 };
+pub use demo_sides::DemoSideEvidenceRepository;
 pub use demo_stats::{
     CURRENT_EXTRACTOR_VERSION, DemoPlayerStatsRepository, DemoStatFact, LeaderboardEntry,
     LeaderboardQuery, LeaderboardScope, PlayerStatsEntry, PlayerStatsQuery, PlayerStatsSort,
@@ -89,7 +91,7 @@ pub use league_team::{
     UpdateLeagueTeam,
 };
 pub use match_lifecycle::{CreateMatchStatusLog, MatchStatusLogRepository};
-pub use match_lineup::{MatchLineupRepository, MaterializeDemoLineup};
+pub use match_lineup::{MatchLineupRepository, MaterializeDemoLineup, ReplaceDemoGameLineup};
 pub use notification::NotificationRepository;
 pub use permission::PermissionRepository;
 pub use player_game_profile::PlayerGameProfileRepository;

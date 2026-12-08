@@ -6,10 +6,11 @@ use async_trait::async_trait;
 use portal_core::types::{LineupSource, substitutes_are_minority};
 use portal_core::{DomainError, ResultClaimId, TournamentMatchId, TournamentRegistrationId};
 use portal_db::{
-    PgLeagueTeamMemberRepository, PgMatchLineupRepository, PgTournamentMatchRepository,
-    PgTournamentRegistrationRepository, PgTournamentRepository,
+    PgDemoSideEvidenceRepository, PgLeagueTeamMemberRepository, PgMatchLineupRepository,
+    PgTournamentMatchRepository, PgTournamentRegistrationRepository, PgTournamentRepository,
 };
-use portal_domain::entities::demo::DemoPlayer;
+use portal_domain::entities::demo::{DemoPlayer, ParsedDemoMetadata};
+use portal_domain::entities::demo_sides::{DemoSideResolution, RegistrationSide};
 use portal_domain::entities::demo_validation::{
     DemoValidationResult, TeamSide, UnrecognizedPlayer,
 };
@@ -18,9 +19,10 @@ use portal_domain::repositories::match_lineup::MatchLineupRepository;
 use portal_domain::repositories::tournament::{
     TournamentMatchRepository, TournamentRegistrationRepository, TournamentRepository,
 };
+use portal_domain::services::demo_sides::{DemoSideResolver, demo_side_player};
 use portal_domain::services::tournament::{DemoValidationOutcome, MatchDemoValidator};
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::state::AppDemoService;
 use crate::state::AppEligibilityService;
@@ -33,6 +35,9 @@ pub struct DemoValidatorAdapter {
     result_service: AppResultService,
     /// Phase D enforcement of the §0.4 lineup rules on the demo-derived lineup.
     enforcer: LineupEnforcer,
+    /// Maps each demo's teams to the match's sides (shared with the lineup
+    /// materializer).
+    side_resolver: DemoSideResolver<PgDemoSideEvidenceRepository>,
 }
 
 impl DemoValidatorAdapter {
@@ -46,6 +51,7 @@ impl DemoValidatorAdapter {
         tournament_repo: Arc<PgTournamentRepository>,
         registration_repo: Arc<PgTournamentRegistrationRepository>,
         member_repo: Arc<PgLeagueTeamMemberRepository>,
+        side_evidence_repo: Arc<PgDemoSideEvidenceRepository>,
         eligibility_service: AppEligibilityService,
     ) -> Self {
         Self {
@@ -59,6 +65,7 @@ impl DemoValidatorAdapter {
                 member_repo,
                 eligibility_service,
             ),
+            side_resolver: DemoSideResolver::new(side_evidence_repo),
         }
     }
 }
@@ -144,10 +151,9 @@ impl LineupEnforcer {
                     "SIDE UNASSIGNED: registered player '{}' could not be assigned to a side — admin must resolve (attribution kept)",
                     p.player_name
                 ),
-                // The side is precisely what is unknown; default to team 1 for
-                // the review payload, the admin resolves the real side.
-                team_side: TeamSide::Team1,
-                registration_side: 1,
+                // The side is precisely what is unknown; the admin resolves it.
+                team_side: TeamSide::Unknown,
+                registration_side: 0,
             })
             .collect())
     }
@@ -407,7 +413,20 @@ impl MatchDemoValidator for DemoValidatorAdapter {
             // existing two-captain `roster_mismatch` review rather than being
             // silently attributed.
             let demo = &link_data.demo;
-            let mut unrecognized = collect_unrecognized_players(&link_data.players, demo);
+            // Which participant each of the demo's teams is, from player
+            // evidence (never from the demo's label order).
+            let sides = self
+                .side_resolver
+                .resolve(match_id, demo, &link_data.players)
+                .await?;
+            if let Some(reason) = sides
+                .as_ref()
+                .and_then(DemoSideResolution::unresolved_reason)
+            {
+                warn!(match_id = %match_id, demo_id = %demo.id, reason,
+                    "Demo validation: demo teams not mapped to participants");
+            }
+            let mut unrecognized = unrecognized_from_players(&link_data.players, sides.as_ref());
 
             // §0b correction: a registered player whose side could not be
             // inferred (in neither side's demo lineup) keeps attribution but is
@@ -434,14 +453,38 @@ impl MatchDemoValidator for DemoValidatorAdapter {
                 let extracted_score = (metadata.team1_score, metadata.team2_score);
                 validation.extracted_score = Some(extracted_score);
 
-                if let Some(confidence) = demo_score_agreement(extracted_score, claimed_score) {
-                    validation.is_valid = true;
-                    validation.confidence = confidence;
-                } else {
-                    validation.add_error(format!(
-                        "Score mismatch: demo shows {}-{} but claim says {}-{}",
-                        extracted_score.0, extracted_score.1, claimed_score.0, claimed_score.1,
-                    ));
+                match oriented_demo_score(metadata, sides.as_ref()) {
+                    // The demo's teams are known: the score must agree as
+                    // participant 1 - participant 2, so a claim with the
+                    // winner reversed is caught.
+                    Some(oriented) if oriented == claimed_score => {
+                        validation.extracted_score = Some(oriented);
+                        validation.is_valid = true;
+                        validation.confidence = 0.95;
+                    }
+                    Some(oriented) => {
+                        validation.extracted_score = Some(oriented);
+                        validation.add_error(format!(
+                            "Score mismatch: demo shows {}-{} (participant 1-participant 2) but claim says {}-{}",
+                            oriented.0, oriented.1, claimed_score.0, claimed_score.1,
+                        ));
+                    }
+                    None => {
+                        if let Some(confidence) =
+                            demo_score_agreement(extracted_score, claimed_score)
+                        {
+                            validation.is_valid = true;
+                            validation.confidence = confidence;
+                        } else {
+                            validation.add_error(format!(
+                                "Score mismatch: demo shows {}-{} but claim says {}-{}",
+                                extracted_score.0,
+                                extracted_score.1,
+                                claimed_score.0,
+                                claimed_score.1,
+                            ));
+                        }
+                    }
                 }
 
                 // Check map name (if game result has map info)
@@ -515,38 +558,24 @@ impl MatchDemoValidator for DemoValidatorAdapter {
 /// is the ringer case: an outsider has no account. Each such player becomes an
 /// [`UnrecognizedPlayer`], which the review flow turns into a `roster_mismatch`.
 ///
-/// The team side is inferred from the demo's own team names (`team1`/`team2` in
-/// the parsed metadata). When metadata is absent or the name doesn't match,
-/// the player is attributed to team 1 — the review is raised regardless, and an
-/// admin resolves the exact side.
-fn collect_unrecognized_players(
-    players: &[DemoPlayer],
-    demo: &portal_domain::entities::demo::Demo,
-) -> Vec<UnrecognizedPlayer> {
-    let team_names = demo
-        .metadata
-        .as_ref()
-        .map(|m| (m.team1_name.clone(), m.team2_name.clone()));
-    unrecognized_from_players(players, team_names.as_ref())
-}
-
-/// Core of [`collect_unrecognized_players`], decoupled from the `Demo` shell so
-/// it can be unit-tested. `team_names` are the demo's `(team1, team2)` names.
+/// The side comes from the shared demo-side resolution: the player's demo
+/// team when the demo's teams were mapped to the participants, else their own
+/// evidence (a Steam ID the match config listed). With neither, the side is
+/// [`TeamSide::Unknown`] — never guessed from the demo's label order. The
+/// review is raised either way.
 fn unrecognized_from_players(
     players: &[DemoPlayer],
-    team_names: Option<&(String, String)>,
+    sides: Option<&DemoSideResolution>,
 ) -> Vec<UnrecognizedPlayer> {
-    let (team1_name, team2_name) = team_names.cloned().unwrap_or_default();
-
     players
         .iter()
         .filter(|p| p.player_id.is_none())
         .map(|p| {
-            // Infer the side from the demo's team name; default to team 1.
-            let (team_side, registration_side) = match p.team_name.as_deref() {
-                Some(name) if !team2_name.is_empty() && name == team2_name => (TeamSide::Team2, 2),
-                Some(name) if !team1_name.is_empty() && name == team1_name => (TeamSide::Team1, 1),
-                _ => (TeamSide::Team1, 1),
+            let side = sides.and_then(|r| r.place(&demo_side_player(p)).side());
+            let (team_side, registration_side) = match side {
+                Some(RegistrationSide::One) => (TeamSide::Team1, 1),
+                Some(RegistrationSide::Two) => (TeamSide::Team2, 2),
+                None => (TeamSide::Unknown, 0),
             };
             UnrecognizedPlayer {
                 steam_id: p.steam_id.clone(),
@@ -558,11 +587,33 @@ fn unrecognized_from_players(
         .collect()
 }
 
+/// The demo's map score as (participant 1, participant 2), when the demo's
+/// teams are mapped to the participants. The metadata's `team1_score`
+/// belongs to its `team1_name` label, whatever that label's side.
+fn oriented_demo_score(
+    metadata: &ParsedDemoMetadata,
+    sides: Option<&DemoSideResolution>,
+) -> Option<(i32, i32)> {
+    let sides = sides?;
+    let first = sides.side_for_label(&metadata.team1_name)?;
+    let second = sides.side_for_label(&metadata.team2_name)?;
+    match (first, second) {
+        (RegistrationSide::One, RegistrationSide::Two) => {
+            Some((metadata.team1_score, metadata.team2_score))
+        }
+        (RegistrationSide::Two, RegistrationSide::One) => {
+            Some((metadata.team2_score, metadata.team1_score))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a demo's map score agrees with the claimed one, and how surely.
 ///
-/// The demo's team 1 is whoever MatchZy listed first, which need not be the
-/// match's participant 1, so the claimed score is accepted in either
-/// orientation. Comparing positionally only flagged correct results whose
+/// Used only when the demo's teams could not be mapped to the participants
+/// (see [`oriented_demo_score`]): the demo's team 1 is an arbitrary label
+/// (demo-stats names the group that started on CT `team_1`), so the claimed
+/// score is then accepted in either orientation. Comparing positionally only flagged correct results whose
 /// demo listed the teams the other way round as a score mismatch, which
 /// paused the completion and held up the standings until an admin approved.
 fn demo_score_agreement(demo: (i32, i32), claimed: (i32, i32)) -> Option<f32> {
@@ -578,6 +629,11 @@ fn demo_score_agreement(demo: (i32, i32), claimed: (i32, i32)) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portal_core::{DemoId, DemoPlayerId, PlayerId};
+    use portal_domain::entities::demo::DemoPlayerStats;
+    use portal_domain::entities::demo_sides::{
+        EvidenceKey, SideEvidence, SideEvidenceSource, resolve_demo_team_sides,
+    };
 
     #[test]
     fn a_demo_score_matches_in_either_team_order() {
@@ -585,8 +641,6 @@ mod tests {
         assert_eq!(demo_score_agreement((7, 13), (13, 7)), Some(0.8));
         assert_eq!(demo_score_agreement((13, 9), (13, 7)), None);
     }
-    use portal_core::{DemoId, DemoPlayerId, PlayerId};
-    use portal_domain::entities::demo::DemoPlayerStats;
 
     fn demo_player(steam_id: &str, team: &str, player_id: Option<PlayerId>) -> DemoPlayer {
         DemoPlayer {
@@ -601,28 +655,61 @@ mod tests {
         }
     }
 
+    fn config_evidence(steam: &str, side: RegistrationSide) -> SideEvidence {
+        SideEvidence {
+            key: EvidenceKey::Steam(steam.to_string()),
+            side,
+            source: SideEvidenceSource::MatchConfig,
+        }
+    }
+
+    fn resolution(players: &[DemoPlayer], evidence: &[SideEvidence]) -> DemoSideResolution {
+        let view: Vec<_> = players.iter().map(demo_side_player).collect();
+        resolve_demo_team_sides(&view, evidence)
+    }
+
+    /// The demo lists participant 2's team first ("Alpha" is side 2): the
+    /// ringers' sides follow the players, not the label order.
     #[test]
-    fn only_unregistered_players_are_flagged_as_ringers() {
-        let names = ("Alpha".to_string(), "Bravo".to_string());
+    fn ringers_take_the_side_of_their_demo_team() {
         let players = vec![
             // Registered (has an account) -> recognised, not a ringer.
             demo_player("111", "Alpha", Some(PlayerId::new())),
-            // Unregistered on team1 -> ringer, side 1.
+            demo_player("444", "Bravo", Some(PlayerId::new())),
+            // Unregistered on Alpha -> ringer, side 2.
             demo_player("222", "Alpha", None),
-            // Unregistered on team2 -> ringer, side 2.
+            // Unregistered on Bravo -> ringer, side 1.
             demo_player("333", "Bravo", None),
         ];
+        let sides = resolution(
+            &players,
+            &[
+                config_evidence("111", RegistrationSide::Two),
+                config_evidence("444", RegistrationSide::One),
+            ],
+        );
+        assert!(sides.is_resolved(), "{}", sides.summary());
 
-        let out = unrecognized_from_players(&players, Some(&names));
+        let out = unrecognized_from_players(&players, Some(&sides));
         assert_eq!(out.len(), 2, "only the two accountless players are ringers");
-
         let s2 = out.iter().find(|u| u.steam_id == "222").unwrap();
-        assert_eq!(s2.registration_side, 1);
-        assert_eq!(s2.team_side, TeamSide::Team1);
-
+        assert_eq!((s2.team_side, s2.registration_side), (TeamSide::Team2, 2));
         let s3 = out.iter().find(|u| u.steam_id == "333").unwrap();
-        assert_eq!(s3.registration_side, 2);
-        assert_eq!(s3.team_side, TeamSide::Team2);
+        assert_eq!((s3.team_side, s3.registration_side), (TeamSide::Team1, 1));
+    }
+
+    #[test]
+    fn a_ringer_whose_side_is_unknown_is_not_put_on_team_1() {
+        let players = vec![
+            demo_player("111", "Alpha", Some(PlayerId::new())),
+            demo_player("222", "Alpha", None),
+        ];
+        for sides in [None, Some(resolution(&players, &[]))] {
+            let out = unrecognized_from_players(&players, sides.as_ref());
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].team_side, TeamSide::Unknown);
+            assert_eq!(out[0].registration_side, 0);
+        }
     }
 
     #[test]
@@ -632,5 +719,38 @@ mod tests {
             demo_player("2", "Bravo", Some(PlayerId::new())),
         ];
         assert!(unrecognized_from_players(&players, None).is_empty());
+    }
+
+    #[test]
+    fn the_demo_score_is_oriented_by_the_resolved_sides() {
+        let players = vec![
+            demo_player("1", "team_1", None),
+            demo_player("2", "team_2", None),
+        ];
+        let meta = ParsedDemoMetadata {
+            map_name: "de_dust2".into(),
+            match_date: None,
+            team1_name: "team_1".into(),
+            team2_name: "team_2".into(),
+            team1_score: 13,
+            team2_score: 7,
+            total_rounds: 20,
+            duration_seconds: None,
+        };
+        // team_1 is participant 2: participant 1 scored 7.
+        let sides = resolution(
+            &players,
+            &[
+                config_evidence("1", RegistrationSide::Two),
+                config_evidence("2", RegistrationSide::One),
+            ],
+        );
+        assert_eq!(oriented_demo_score(&meta, Some(&sides)), Some((7, 13)));
+        // Unknown sides: no orientation (the either-order check applies).
+        assert_eq!(
+            oriented_demo_score(&meta, Some(&resolution(&players, &[]))),
+            None
+        );
+        assert_eq!(oriented_demo_score(&meta, None), None);
     }
 }

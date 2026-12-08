@@ -398,6 +398,16 @@ where
         Ok(placed)
     }
 
+    async fn clear_demo_lineup_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<u64, DomainError> {
+        self.lineup_repo
+            .clear_demo_game(match_id, game_number)
+            .await
+    }
+
     async fn prune_demo_lineups(&self, match_id: TournamentMatchId) -> Result<u64, DomainError> {
         self.lineup_repo.prune_demo_games(match_id).await
     }

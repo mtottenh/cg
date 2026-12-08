@@ -15,11 +15,12 @@ use portal_domain::repositories::match_lineup::{
     MatchLineupRepository, MaterializeDemoLineup, ReplaceDemoGameLineup,
 };
 
-/// Serialize writers of one match's demo lineup rows (map replaces, the
-/// rebuild's prune) for the rest of the transaction. Under READ COMMITTED,
+/// Serialize writers of one match's demo lineup rows and map-numbered demo
+/// links (map replaces, the rebuild's prune, auto-link numbering) for the
+/// rest of the transaction. Under READ COMMITTED,
 /// two replaces of one map could otherwise interleave their delete and
 /// inserts.
-async fn lock_match_demo_lineups(
+pub(crate) async fn lock_match_demo_lineups(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     match_id: TournamentMatchId,
 ) -> Result<(), DomainError> {
@@ -418,6 +419,30 @@ impl MatchLineupRepository for PgMatchLineupRepository {
         }
 
         tx.commit().await.map_err(internal)
+    }
+
+    async fn clear_demo_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<u64, DomainError> {
+        let internal = |e: sqlx::Error| DomainError::Internal(e.to_string());
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        lock_match_demo_lineups(&mut tx, match_id).await?;
+        let result = sqlx::query(
+            r"DELETE FROM match_lineup_players mlp
+              USING match_lineups ml
+              WHERE ml.id = mlp.lineup_id AND ml.match_id = $1
+                AND mlp.source = 'demo'
+                AND mlp.game_number IS NOT DISTINCT FROM $2",
+        )
+        .bind(match_id.as_uuid())
+        .bind(game_number)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(result.rows_affected())
     }
 
     async fn prune_demo_games(&self, match_id: TournamentMatchId) -> Result<u64, DomainError> {

@@ -47,6 +47,14 @@ pub trait DemoLineupMaterializer: Send + Sync {
         players: &[DemoPlayer],
     ) -> Result<usize, DomainError>;
 
+    /// Delete every demo lineup row of one map of the match (`None`: the
+    /// unnumbered rows). Returns the rows deleted.
+    async fn clear_demo_lineup_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<u64, DomainError>;
+
     /// Delete the match's demo lineup rows for maps no linked demo stands for
     /// any more. Returns the rows deleted.
     async fn prune_demo_lineups(&self, match_id: TournamentMatchId) -> Result<u64, DomainError>;
@@ -500,6 +508,56 @@ where
         Ok(link)
     }
 
+    /// Set or change the map number of an existing link (admin re-link),
+    /// and move its demo's lineup rows to the new map.
+    ///
+    /// The old map's rows are cleared and rebuilt from the demos still on
+    /// it (for the unnumbered map: every remaining unnumbered link), then
+    /// this demo is materialized as the new map. A number another demo of the
+    /// match holds is a conflict; the same number is a conflict too (nothing
+    /// to change).
+    #[instrument(skip(self))]
+    pub async fn renumber_link(
+        &self,
+        demo_id: DemoId,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<DemoMatchLink, DomainError> {
+        let Some(link) = self
+            .link_repo
+            .find_by_demo_and_match(demo_id, match_id)
+            .await?
+        else {
+            return Err(DomainError::LookupFailed {
+                resource: "demo match link",
+                query: format!("demo={demo_id},match={match_id}"),
+            });
+        };
+        if link.game_number == game_number {
+            return Err(DomainError::conflict(format!(
+                "Demo {demo_id} is already linked to match {match_id} as that map"
+            )));
+        }
+        let old = link.game_number;
+        let updated = self.link_repo.set_game_number(link.id, game_number).await?;
+
+        if let Some(materializer) = self.lineup_materializer.as_ref() {
+            materializer.clear_demo_lineup_game(match_id, old).await?;
+            for other in self.link_repo.find_by_match(match_id).await? {
+                if other.game_number != old && other.demo_id != demo_id {
+                    continue;
+                }
+                if let Some(demo) = self.demo_repo.find_by_id(other.demo_id).await? {
+                    self.materialize_lineup(&demo, match_id, other.game_number)
+                        .await;
+                }
+            }
+        }
+        info!(demo_id = %demo_id, match_id = %match_id, old = ?old, new = ?game_number,
+            "Renumbered demo link");
+        Ok(updated)
+    }
+
     /// Unlink a demo from a match, erroring when the pairing does not exist.
     ///
     /// This is the admin endpoint's contract: unlinking something that is not
@@ -740,28 +798,24 @@ where
             existing.game_number
         } else {
             // The map number, when the demo's map is played exactly once in
-            // the series and that game has no demo yet. Otherwise the link
-            // stays unnumbered (its lineup rows are then only ever added to,
-            // never replaced: see `ReplaceDemoGameLineup`).
-            let game_number = match demo.metadata.as_ref() {
-                Some(meta) => {
-                    self.link_repo
-                        .infer_game_number(candidate.match_id, demo.id, &meta.map_name)
-                        .await?
-                }
-                None => None,
-            };
+            // the series and that game has no demo yet (decided under the
+            // match's lock, with the insert). Otherwise the link stays
+            // unnumbered: its lineup rows are then only ever added to, never
+            // replaced (see `ReplaceDemoGameLineup`).
             self.link_repo
-                .create(CreateDemoMatchLink {
-                    demo_id: demo.id,
-                    match_id: candidate.match_id,
-                    game_number,
-                    link_type: DemoLinkType::AutoMatched,
-                    confidence_score: Some(confidence),
-                    linked_by_user_id: None,
-                })
-                .await?;
-            game_number
+                .create_numbered_by_map(
+                    CreateDemoMatchLink {
+                        demo_id: demo.id,
+                        match_id: candidate.match_id,
+                        game_number: None,
+                        link_type: DemoLinkType::AutoMatched,
+                        confidence_score: Some(confidence),
+                        linked_by_user_id: None,
+                    },
+                    demo.metadata.as_ref().map(|m| m.map_name.clone()),
+                )
+                .await?
+                .game_number
         };
 
         // Stamp the demo's organization: the match's tournament, and its

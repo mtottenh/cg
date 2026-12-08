@@ -945,3 +945,149 @@ async fn test_auto_link_takes_the_map_number_from_the_series() {
         );
     }
 }
+
+async fn admin_link(
+    app: &TestApp,
+    demo: Uuid,
+    match_id: &str,
+    game: Option<i32>,
+) -> axum::http::StatusCode {
+    app.post_json(
+        &format!("/v1/admin/demos/{demo}/link"),
+        &json!({ "match_id": match_id, "game_number": game }),
+    )
+    .await
+    .status
+}
+
+/// One demo per map: a second demo on an occupied map is a conflict.
+#[tokio::test]
+async fn test_a_second_demo_for_a_linked_map_is_refused() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (_tid, mid, _, _) = create_tournament_with_matches(&app, "dts-one-per-map").await;
+    let first = demo(&app, "dts_opm_1.dem", Utc::now(), ("A", 13), ("B", 2), &[]).await;
+    let second = demo(&app, "dts_opm_2.dem", Utc::now(), ("A", 13), ("B", 2), &[]).await;
+    link(&state, first, &mid, Some(1)).await;
+    let err = state
+        .demo_service
+        .link_to_match(
+            portal_core::DemoId::from(second),
+            mid.parse().unwrap(),
+            Some(1),
+            portal_core::DemoLinkType::Manual,
+            None,
+        )
+        .await
+        .expect_err("map 1 is taken");
+    assert!(
+        matches!(err, portal_core::DomainError::Conflict(_)),
+        "{err:?}"
+    );
+    // Another map, or no number, is fine.
+    link(&state, second, &mid, Some(2)).await;
+}
+
+/// An unnumbered link can be given its map number by an admin re-link: the
+/// demo's lineup moves from the unnumbered rows to that map, and another
+/// demo's map number cannot be taken.
+#[tokio::test]
+async fn test_admin_relink_numbers_an_unnumbered_link() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-renumber", at).await;
+    let dev = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    assign_role_to_user(app.pool(), dev, "platform_admin").await;
+    let mut demos = Vec::new();
+    for k in 0..2 {
+        demos.push(
+            ingest(
+                &state,
+                &app,
+                &format!("dts_renum_{k}.dem"),
+                "de_dust2",
+                at + Duration::minutes(50 * k as i64),
+                &map_players(&r1, &r2, k),
+            )
+            .await,
+        );
+    }
+    assert_eq!(link_numbers(&app, &mid).await, vec![None, None]);
+    assert_eq!(demo_rows(&app, &mid).await.len(), 8);
+
+    assert_eq!(
+        admin_link(&app, demos[0], &mid, Some(1)).await,
+        axum::http::StatusCode::OK
+    );
+    let rows = demo_rows(&app, &mid).await;
+    assert_eq!(rows.len(), 8, "{rows:?}");
+    let map1: Vec<_> = rows.iter().filter(|r| r.2 == Some(1)).collect();
+    assert_eq!(map1.len(), 4, "demo 0's players moved to map 1: {rows:?}");
+    for i in 0..2 {
+        assert!(map1.iter().any(|r| r.1 == r1[i].0 && r.0 == p1));
+        assert!(map1.iter().any(|r| r.1 == r2[i].0 && r.0 == p2));
+    }
+    let unnumbered: Vec<_> = rows.iter().filter(|r| r.2.is_none()).collect();
+    assert_eq!(
+        unnumbered.len(),
+        4,
+        "only demo 1's players stay unnumbered: {rows:?}"
+    );
+    assert!(unnumbered.iter().all(|r| r.1 != r1[0].0 && r.1 != r1[1].0));
+
+    // Map 1 is taken now; the same number again is a conflict too.
+    assert_eq!(
+        admin_link(&app, demos[1], &mid, Some(1)).await,
+        axum::http::StatusCode::CONFLICT
+    );
+    assert_eq!(
+        admin_link(&app, demos[0], &mid, Some(1)).await,
+        axum::http::StatusCode::CONFLICT
+    );
+    assert_eq!(
+        admin_link(&app, demos[1], &mid, Some(2)).await,
+        axum::http::StatusCode::OK
+    );
+    let rows = demo_rows(&app, &mid).await;
+    assert!(
+        rows.iter().all(|r| r.2.is_some()),
+        "no unnumbered rows left: {rows:?}"
+    );
+    assert_eq!(rows.len(), 8);
+}
+
+/// `went_live_at` is when the series went live: a later map's `going_live`
+/// does not restamp it.
+#[tokio::test]
+async fn test_went_live_at_keeps_the_first_map() {
+    use portal_domain::repositories::ServerReservationRepository;
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (tid, mid, _, _) = create_tournament_with_matches(&app, "dts-went-live").await;
+    let game_id = get_game_id_str(&app).await;
+    seed_available_server(&state, &game_id, "Live box").await;
+    let (reservation, _) = seed_allocated_reservation(&state, &mid, &tid, &game_id).await;
+    let first = Utc::now() - Duration::hours(1);
+    state
+        .server_reservation_repo
+        .mark_live(reservation.id, first)
+        .await
+        .unwrap();
+    state
+        .server_reservation_repo
+        .mark_live(reservation.id, Utc::now())
+        .await
+        .unwrap();
+    let stored = state
+        .server_reservation_repo
+        .find_by_id(reservation.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let went_live = stored.went_live_at.unwrap();
+    assert!(
+        (went_live - first).num_milliseconds().abs() < 5,
+        "{went_live} vs {first}"
+    );
+}

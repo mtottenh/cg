@@ -77,6 +77,15 @@ pub trait MatchLineupRepository: Send + Sync {
     /// one transaction (see [`ReplaceDemoGameLineup`]).
     async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError>;
 
+    /// Delete every `demo` row of one map of the match (`None`: the
+    /// unnumbered rows), under the match's lineup lock. Used before the map's
+    /// demos are materialized again. Returns the rows deleted.
+    async fn clear_demo_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<u64, DomainError>;
+
     /// Delete the match's `demo` rows of a map no current demo link stands
     /// for (the links are read under the match's lineup lock, so a link
     /// created meanwhile keeps its rows). Returns the rows deleted.

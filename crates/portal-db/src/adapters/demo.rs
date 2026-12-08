@@ -530,6 +530,26 @@ impl PgDemoMatchLinkRepository {
     }
 }
 
+/// `uq_demo_match_links_game` (migration 0113): one demo per map of a match.
+const ONE_DEMO_PER_MAP: &str = "uq_demo_match_links_game";
+
+/// A link insert's error: a taken map number is a conflict.
+fn link_write_error(
+    e: &sqlx::Error,
+    match_id: TournamentMatchId,
+    game_number: Option<i32>,
+) -> DomainError {
+    match e {
+        sqlx::Error::Database(db) if db.constraint() == Some(ONE_DEMO_PER_MAP) => {
+            DomainError::conflict(format!(
+                "Map {} of match {match_id} already has a demo linked",
+                game_number.unwrap_or_default()
+            ))
+        }
+        _ => DomainError::internal(format!("Failed to create demo match link: {e}")),
+    }
+}
+
 #[async_trait]
 impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
     async fn find_by_id(&self, id: DemoMatchLinkId) -> Result<Option<DemoMatchLink>, DomainError> {
@@ -593,47 +613,6 @@ impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
         .map_err(|e| DomainError::internal(format!("Failed to find match links: {e}")))?;
 
         rows.into_iter().map(link_row_to_domain).collect()
-    }
-
-    async fn infer_game_number(
-        &self,
-        match_id: TournamentMatchId,
-        demo_id: DemoId,
-        map_name: &str,
-    ) -> Result<Option<i32>, DomainError> {
-        let games: Vec<i32> = sqlx::query_scalar(
-            r"
-            SELECT g.game_number FROM tournament_match_games g
-            WHERE g.match_id = $1
-              AND lower(btrim(g.map_id)) = lower(btrim($3))
-              AND btrim($3) <> ''
-              AND NOT EXISTS (
-                  SELECT 1 FROM demo_match_links l
-                  WHERE l.match_id = g.match_id AND l.game_number = g.game_number
-                    AND l.demo_id <> $2
-              )
-            ",
-        )
-        .bind(match_id.as_uuid())
-        .bind(demo_id.as_uuid())
-        .bind(map_name)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| DomainError::internal(format!("Failed to infer the map number: {e}")))?;
-        // The map must also be played only once in the series.
-        let same_map_games: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM tournament_match_games \
-             WHERE match_id = $1 AND lower(btrim(map_id)) = lower(btrim($2))",
-        )
-        .bind(match_id.as_uuid())
-        .bind(map_name)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| DomainError::internal(format!("Failed to infer the map number: {e}")))?;
-        Ok(match games[..] {
-            [game] if same_map_games == 1 => Some(game),
-            _ => None,
-        })
     }
 
     async fn find_missing_demo_lineup(
@@ -786,8 +765,94 @@ impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
         .bind(new_link.linked_by_user_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| DomainError::internal(format!("Failed to create demo match link: {e}")))?;
+        .map_err(|e| link_write_error(&e, link.match_id, link.game_number))?;
 
+        link_row_to_domain(row)
+    }
+
+    async fn create_numbered_by_map(
+        &self,
+        link: CreateDemoMatchLink,
+        map_name: Option<String>,
+    ) -> Result<DemoMatchLink, DomainError> {
+        let internal =
+            |e: sqlx::Error| DomainError::internal(format!("Failed to auto-link demo: {e}"));
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        crate::adapters::match_lineup::lock_match_demo_lineups(&mut tx, link.match_id).await?;
+
+        // Under the lock: the number is free when nothing else holds it now.
+        let game_number: Option<i32> =
+            match map_name.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                None => None,
+                Some(map) => {
+                    let games: Vec<(i32, bool)> = sqlx::query_as(
+                        r"
+                    SELECT g.game_number, EXISTS (
+                        SELECT 1 FROM demo_match_links l
+                        WHERE l.match_id = g.match_id AND l.game_number = g.game_number
+                    ) AS taken
+                    FROM tournament_match_games g
+                    WHERE g.match_id = $1 AND lower(btrim(g.map_id)) = lower($2)
+                    ",
+                    )
+                    .bind(link.match_id.as_uuid())
+                    .bind(map)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(internal)?;
+                    // The map must be played once in the series, its game free.
+                    match games[..] {
+                        [(game, false)] => Some(game),
+                        _ => None,
+                    }
+                }
+            };
+
+        let row = sqlx::query_as::<_, DemoMatchLinkRow>(
+            r"
+            INSERT INTO demo_match_links (demo_id, match_id, game_number, link_type, confidence_score, linked_by_user_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING *
+            ",
+        )
+        .bind(link.demo_id.as_uuid())
+        .bind(link.match_id.as_uuid())
+        .bind(game_number)
+        .bind(link.link_type.to_string())
+        .bind(link.confidence_score)
+        .bind(link.linked_by_user_id.map(|id| id.as_uuid()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| link_write_error(&e, link.match_id, game_number))?;
+        tx.commit().await.map_err(internal)?;
+        link_row_to_domain(row)
+    }
+
+    async fn set_game_number(
+        &self,
+        id: DemoMatchLinkId,
+        game_number: Option<i32>,
+    ) -> Result<DemoMatchLink, DomainError> {
+        let row = sqlx::query_as::<_, DemoMatchLinkRow>(
+            "UPDATE demo_match_links SET game_number = $2 WHERE id = $1 RETURNING *",
+        )
+        .bind(id.as_uuid())
+        .bind(game_number)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(db) if db.constraint() == Some(ONE_DEMO_PER_MAP) => {
+                DomainError::conflict(format!(
+                    "Another demo is already linked as map {} of this match",
+                    game_number.unwrap_or_default()
+                ))
+            }
+            _ => DomainError::internal(format!("Failed to renumber demo match link: {e}")),
+        })?
+        .ok_or_else(|| DomainError::LookupFailed {
+            resource: "demo match link",
+            query: format!("id={id}"),
+        })?;
         link_row_to_domain(row)
     }
 

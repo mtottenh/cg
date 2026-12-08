@@ -363,6 +363,11 @@ impl Placement {
 /// times its weight for the other. The demo resolves only when there are
 /// exactly two labels and they are decided to different sides. Labels are
 /// compared exactly; a player without one counts for no team.
+///
+/// A 1v1 demo never resolves: each team is one player, below
+/// [`MIN_SUPPORTING_PLAYERS`]. Each player is then placed by their own
+/// evidence (the registrant, the config), and the validator checks the score
+/// in either order rather than oriented.
 #[must_use]
 pub fn resolve_demo_team_sides(
     players: &[DemoSidePlayer],

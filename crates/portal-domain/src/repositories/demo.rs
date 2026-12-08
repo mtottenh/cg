@@ -148,17 +148,25 @@ pub trait DemoMatchLinkRepository: Send + Sync {
         match_id: TournamentMatchId,
     ) -> Result<Vec<DemoMatchLink>, DomainError>;
 
-    /// The map number of `match_id` a demo of `map_name` stands for, when
-    /// that is unambiguous: exactly one of the match's games is on that map
-    /// (case-insensitive) and no other demo is linked to that game yet.
-    /// `None` otherwise (e.g. the same map played twice, or a workshop map
-    /// whose demo name differs from the pool id).
-    async fn infer_game_number(
+    /// Create an auto-link whose map number is taken from the series:
+    /// the one game of the match on `map_name` (case-insensitive), when the
+    /// map is played once in the series and no other demo holds that game.
+    /// Otherwise the link is unnumbered. `link.game_number` is ignored. The
+    /// numbering and the insert run under the match's lineup lock, so two
+    /// demos of one map auto-linking at once cannot both take the number.
+    async fn create_numbered_by_map(
         &self,
-        match_id: TournamentMatchId,
-        demo_id: DemoId,
-        map_name: &str,
-    ) -> Result<Option<i32>, DomainError>;
+        link: CreateDemoMatchLink,
+        map_name: Option<String>,
+    ) -> Result<DemoMatchLink, DomainError>;
+
+    /// Set or change a link's map number. A number another demo of the match
+    /// already holds is a conflict.
+    async fn set_game_number(
+        &self,
+        id: DemoMatchLinkId,
+        game_number: Option<i32>,
+    ) -> Result<DemoMatchLink, DomainError>;
 
     /// Links whose demo has players resolved to accounts but whose match has
     /// no demo-derived lineup rows for the link's game number yet, oldest

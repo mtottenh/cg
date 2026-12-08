@@ -406,6 +406,10 @@ pub trait ServerReservationRepository: Send + Sync + 'static {
         at: DateTime<Utc>,
     ) -> Result<(), DomainError>;
 
+    /// Status `live`. `went_live_at` keeps the FIRST map's time: MatchZy
+    /// sends `going_live` for every map, and a later map must not restamp
+    /// when the series went live (per-map times are on
+    /// `tournament_match_games.started_at`).
     async fn mark_live(
         &self,
         id: ServerReservationId,

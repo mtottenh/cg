@@ -436,6 +436,10 @@ pub async fn associate_demo(
 }
 
 /// Link a demo to a tournament match.
+///
+/// Re-linking a demo already linked to the match sets or changes the link's
+/// map number (`game_number`) and moves the demo's lineup rows to that map;
+/// it answers 200. A map number another demo of the match holds is a 409.
 #[utoipa::path(
     post,
     path = "/v1/admin/demos/{id}/link",
@@ -444,12 +448,13 @@ pub async fn associate_demo(
     ),
     request_body = LinkDemoToMatchRequest,
     responses(
+        (status = 200, description = "Existing link renumbered to the requested map", body = DataResponse<DemoMatchLinkResponse>),
         (status = 201, description = "Demo linked to match", body = DataResponse<DemoMatchLinkResponse>),
         (status = 400, description = "Validation error", body = ApiError),
         (status = 401, description = "Unauthorized", body = ApiError),
         (status = 403, description = "Admin access required", body = ApiError),
         (status = 404, description = "Demo not found", body = ApiError),
-        (status = 409, description = "Demo already linked to this match", body = ApiError),
+        (status = 409, description = "Demo already linked to this match as that map, or another demo holds the map", body = ApiError),
     ),
     security(("bearer_auth" = [])),
     tag = "admin"
@@ -473,11 +478,32 @@ pub async fn link_demo_to_match(
         .parse()
         .map_err(|_| ApiError::bad_request("Invalid link type"))?;
 
+    let match_id = TournamentMatchId::from(request.match_id);
+    let already_linked = state
+        .demo_service
+        .get_demo_links(demo_id)
+        .await?
+        .iter()
+        .any(|l| l.match_id == match_id);
+    if already_linked {
+        let link = state
+            .demo_service
+            .renumber_link(demo_id, match_id, request.game_number)
+            .await?;
+        return Ok((
+            StatusCode::OK,
+            Json(DataResponse::new(
+                DemoMatchLinkResponse::from(link),
+                request_id,
+            )),
+        ));
+    }
+
     let link = state
         .demo_service
         .link_to_match(
             demo_id,
-            TournamentMatchId::from(request.match_id),
+            match_id,
             request.game_number,
             link_type,
             Some(auth.user_id),

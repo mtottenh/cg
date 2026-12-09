@@ -15,7 +15,8 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::entities::demo::{Demo, DemoPlayer};
-use crate::entities::demo_sides::{Placement, RegistrationSide};
+use crate::entities::demo_sides::{DemoSideResolution, Placement, RegistrationSide};
+use crate::entities::map_result::{MapDemoChoice, MapWinRules, choose_map_demo, demo_first_round};
 use crate::entities::match_lineup::{
     DeclareLineupCommand, LineupPlayerInput, MatchLineup, MatchLineupWithPlayers,
 };
@@ -310,20 +311,13 @@ where
     /// Place one demo's resolved players on the match's sides. A player the
     /// demo shows in no live round (warmup only) did not play the map, so
     /// gets no slot; unknown rounds (older stats JSON) keep them.
-    async fn place_demo_players(
-        &self,
+    fn place_demo_players(
         match_id: TournamentMatchId,
         game_number: Option<i32>,
         demo: &Demo,
         players: &[DemoPlayer],
-    ) -> Result<Vec<(RegistrationSide, LineupPlayerInput)>, DomainError> {
-        let Some(resolution) = self
-            .side_resolver
-            .resolve(match_id, demo, players, game_number)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
+        resolution: &DemoSideResolution,
+    ) -> Vec<(RegistrationSide, LineupPlayerInput)> {
         if let Some(reason) = resolution.unresolved_reason() {
             warn!(
                 match_id = %match_id,
@@ -381,7 +375,7 @@ where
                 },
             ));
         }
-        Ok(placed)
+        placed
     }
 }
 
@@ -390,6 +384,170 @@ fn demo_rounds(demo: &Demo) -> i32 {
     demo.metadata
         .as_ref()
         .map_or(0, |m| m.team1_score.saturating_add(m.team2_score))
+}
+
+/// The side that won the demo's map, when its teams map to the sides.
+fn demo_winner(demo: &Demo, resolution: &DemoSideResolution) -> Option<RegistrationSide> {
+    let meta = demo.metadata.as_ref()?;
+    let label = match meta.team1_score.cmp(&meta.team2_score) {
+        std::cmp::Ordering::Greater => &meta.team1_name,
+        std::cmp::Ordering::Less => &meta.team2_name,
+        std::cmp::Ordering::Equal => return None,
+    };
+    resolution.side_for_label(label)
+}
+
+/// One demo of a map, resolved.
+struct ResolvedDemo<'a> {
+    demo: &'a DemoWithPlayers,
+    resolution: DemoSideResolution,
+    rules: Option<MapWinRules>,
+}
+
+/// Which of a map's demos make its lineup, in the order their placements
+/// win (a player two demos put on different sides takes the first's side).
+///
+/// The demo standing for the map ([`choose_map_demo`]: completed, agreeing,
+/// longest — the series reconciler's rule) comes first. Another demo's
+/// players count only for rounds the standing demo did not record: a demo
+/// from before a backup restore (it starts earlier than the restored demo)
+/// counts; an attempt the standing demo replays from the same round or
+/// earlier (a restart from round 1) does not. A demo whose rounds are not
+/// known counts. With no standing demo (none completed, or the completed
+/// ones disagree), every demo counts, longest first.
+fn lineup_demos<'a>(resolved: &'a [ResolvedDemo<'a>]) -> Vec<&'a ResolvedDemo<'a>> {
+    let mut by_length: Vec<&ResolvedDemo> = resolved.iter().collect();
+    by_length.sort_by_key(|d| std::cmp::Reverse(demo_rounds(&d.demo.demo)));
+    let rules = resolved.first().and_then(|d| d.rules);
+    let chosen = rules.and_then(|rules| {
+        let indexed: Vec<usize> = (0..resolved.len()).collect();
+        match choose_map_demo(
+            &indexed,
+            &rules,
+            |&i| {
+                resolved[i]
+                    .demo
+                    .demo
+                    .metadata
+                    .as_ref()
+                    .map_or((0, 0), |m| (m.team1_score, m.team2_score))
+            },
+            |&i| demo_winner(&resolved[i].demo.demo, &resolved[i].resolution),
+        ) {
+            MapDemoChoice::Chosen(i) => Some(i),
+            _ => None,
+        }
+    });
+    let Some(chosen) = chosen.map(|i| &resolved[i]) else {
+        return by_length;
+    };
+    let chosen_first = demo_first_round(&chosen.demo.demo);
+    let mut out = vec![chosen];
+    for d in by_length {
+        if std::ptr::eq(d, chosen) {
+            continue;
+        }
+        let replayed = match (demo_first_round(&d.demo.demo), chosen_first) {
+            (Some(own), Some(standing)) => own >= standing,
+            _ => false,
+        };
+        if !replayed {
+            out.push(d);
+        }
+    }
+    out
+}
+
+impl<LR, MR, RR, MMR, SER> LineupService<LR, MR, RR, MMR, SER>
+where
+    LR: MatchLineupRepository,
+    MR: TournamentMatchRepository,
+    RR: TournamentRegistrationRepository,
+    MMR: LeagueTeamMemberRepository,
+    SER: DemoSideEvidenceRepository,
+{
+    /// The lineup rows one map would get from `demos` (see
+    /// [`crate::services::demo::DemoLineupMaterializer::materialize_game`]),
+    /// without writing them. `None` when the match lacks two participants.
+    pub async fn plan_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<ReplaceDemoGameLineup>, DomainError> {
+        let match_ = self
+            .match_repo
+            .find_by_id(match_id)
+            .await?
+            .ok_or(DomainError::TournamentMatchNotFound(match_id))?;
+        let (Some(reg1), Some(reg2)) = (
+            match_.participant1_registration_id,
+            match_.participant2_registration_id,
+        ) else {
+            return Ok(None);
+        };
+
+        let mut resolved = Vec::new();
+        for d in demos {
+            if let Some((resolution, rules)) = self
+                .side_resolver
+                .resolve_with_rules(match_id, &d.demo, &d.players, game_number)
+                .await?
+            {
+                resolved.push(ResolvedDemo {
+                    demo: d,
+                    resolution,
+                    rules,
+                });
+            }
+        }
+        let used = lineup_demos(&resolved);
+        if used.len() < resolved.len() {
+            info!(match_id = %match_id, game_number = ?game_number,
+                demos = resolved.len(), used = used.len(),
+                "Map's lineup leaves out attempts the standing demo replayed");
+        }
+
+        let mut chosen: Vec<(RegistrationSide, LineupPlayerInput)> = Vec::new();
+        for d in used {
+            for (side, input) in Self::place_demo_players(
+                match_id,
+                game_number,
+                &d.demo.demo,
+                &d.demo.players,
+                &d.resolution,
+            ) {
+                match chosen.iter().find(|(_, c)| c.player_id == input.player_id) {
+                    None => chosen.push((side, input)),
+                    Some((kept, _)) if *kept != side => {
+                        warn!(
+                            match_id = %match_id,
+                            demo_id = %d.demo.demo.id,
+                            game_number = ?game_number,
+                            player_id = %input.player_id,
+                            kept = kept.number(),
+                            "Demos of one map put a player on different sides; keeping the standing demo's"
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        let (mut side1, mut side2) = (Vec::new(), Vec::new());
+        for (side, input) in chosen {
+            match side {
+                RegistrationSide::One => side1.push(input),
+                RegistrationSide::Two => side2.push(input),
+            }
+        }
+        Ok(Some(ReplaceDemoGameLineup {
+            match_id,
+            game_number,
+            demo_ids: demos.iter().map(|d| d.demo.id).collect(),
+            sides: vec![(reg1, side1), (reg2, side2)],
+        }))
+    }
 }
 
 #[async_trait::async_trait]
@@ -412,64 +570,11 @@ where
         // the match page shows. Enforcing the §0.4 lineup rules on it stays
         // opt-in (`league_seasons.lineup_required`), checked by the demo
         // validator.
-        let match_ = self
-            .match_repo
-            .find_by_id(match_id)
-            .await?
-            .ok_or(DomainError::TournamentMatchNotFound(match_id))?;
-        let (Some(reg1), Some(reg2)) = (
-            match_.participant1_registration_id,
-            match_.participant2_registration_id,
-        ) else {
+        let Some(plan) = self.plan_game(match_id, game_number, demos).await? else {
             return Ok(Some(0));
         };
-
-        // The union of every demo's players. A player two demos of the map
-        // put on different sides keeps the side of the longer demo (the
-        // later, fuller attempt); the first demo wins a tie.
-        let mut order: Vec<&DemoWithPlayers> = demos.iter().collect();
-        order.sort_by_key(|d| std::cmp::Reverse(demo_rounds(&d.demo)));
-        let mut chosen: Vec<(RegistrationSide, LineupPlayerInput)> = Vec::new();
-        for d in order {
-            for (side, input) in self
-                .place_demo_players(match_id, game_number, &d.demo, &d.players)
-                .await?
-            {
-                match chosen.iter().find(|(_, c)| c.player_id == input.player_id) {
-                    None => chosen.push((side, input)),
-                    Some((kept, _)) if *kept != side => {
-                        warn!(
-                            match_id = %match_id,
-                            demo_id = %d.demo.id,
-                            game_number = ?game_number,
-                            player_id = %input.player_id,
-                            kept = kept.number(),
-                            "Demos of one map put a player on different sides; keeping the longer demo's"
-                        );
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-
-        let (mut side1, mut side2) = (Vec::new(), Vec::new());
-        for (side, input) in chosen {
-            match side {
-                RegistrationSide::One => side1.push(input),
-                RegistrationSide::Two => side2.push(input),
-            }
-        }
-        let placed = side1.len() + side2.len();
-        let written = self
-            .lineup_repo
-            .replace_demo_game(ReplaceDemoGameLineup {
-                match_id,
-                game_number,
-                demo_ids: demos.iter().map(|d| d.demo.id).collect(),
-                sides: vec![(reg1, side1), (reg2, side2)],
-            })
-            .await?;
-        if !written {
+        let placed: usize = plan.sides.iter().map(|(_, p)| p.len()).sum();
+        if !self.lineup_repo.replace_demo_game(plan).await? {
             info!(match_id = %match_id, game_number = ?game_number,
                 "Map's demo links changed while its lineup was built; reading them again");
             return Ok(None);
@@ -483,6 +588,15 @@ where
         );
         self.reconcile_records(match_id).await;
         Ok(Some(placed))
+    }
+
+    async fn plan_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<ReplaceDemoGameLineup>, DomainError> {
+        Self::plan_game(self, match_id, game_number, demos).await
     }
 
     async fn clear_demo_lineup_game(

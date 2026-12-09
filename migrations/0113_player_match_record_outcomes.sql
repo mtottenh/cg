@@ -12,6 +12,8 @@
 -- / best_win_streak / first_match_at / last_match_at` are derived from it
 -- (streaks in completion order). Reconciling a match rewrites its rows from
 -- its current lineups and result; it does not touch game_specific_stats.
+-- Rows are never deleted by reconciliation, only voided (voided_at) and
+-- revived.
 
 ALTER TABLE player_match_stats_applied
     ADD COLUMN outcome VARCHAR(8),
@@ -20,6 +22,10 @@ ALTER TABLE player_match_stats_applied
     -- When the match's cumulative game_specific_stats were applied to the
     -- profile (once per player and match; not re-derived).
     ADD COLUMN game_stats_applied_at TIMESTAMPTZ,
+    -- Set while the match no longer credits the player (result reset or
+    -- replayed, player left the lineup): the row stops counting but is kept,
+    -- so its game_stats_applied_at survives and a replay is not applied twice.
+    ADD COLUMN voided_at TIMESTAMPTZ,
     ADD CONSTRAINT player_match_stats_applied_check_outcome
         CHECK (outcome IS NULL OR outcome IN ('win', 'loss', 'draw'));
 

@@ -1200,7 +1200,7 @@ async fn ledger_row(
 ) -> Option<(Option<String>, Option<Uuid>)> {
     sqlx::query_as(
         "SELECT outcome, registration_id FROM player_match_stats_applied \
-         WHERE match_id = $1::uuid AND player_id = $2",
+         WHERE match_id = $1::uuid AND player_id = $2 AND voided_at IS NULL",
     )
     .bind(match_id)
     .bind(player)
@@ -1488,4 +1488,306 @@ async fn test_streaks_follow_completion_order() {
     let close =
         |a: Option<DateTime<Utc>>, b: DateTime<Utc>| (a.unwrap() - b).num_milliseconds().abs() < 5;
     assert!(close(first_last.0, day) && close(first_last.1, day + Duration::days(1)));
+}
+
+/// Per-round scores for a demo's stats JSON: one round per score from
+/// `first` to `last` (the sum of both teams' score after each round).
+fn rounds_json(first: i32, last: i32) -> Value {
+    let rounds: Vec<Value> = (first..=last)
+        .map(|n| json!({"round_number": n, "round_score": {"team_1": n, "team_2": 0}}))
+        .collect();
+    json!({ "rounds": rounds })
+}
+
+async fn set_rounds(app: &TestApp, demo: Uuid, first: i32, last: i32) {
+    sqlx::query("UPDATE demos SET stats_json = $2 WHERE id = $1")
+        .bind(demo)
+        .bind(rounds_json(first, last))
+        .execute(app.pool())
+        .await
+        .unwrap();
+}
+
+/// A first attempt whose rounds carry on in the completed demo (a backup
+/// restore: the completed demo starts at round 8) counts: its players are in
+/// the map's lineup.
+#[tokio::test]
+async fn test_a_pre_restore_attempt_counts() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (mid, p1, p2, partial, full, a, b) =
+        two_demos_of_map_one(&app, &state, "dts-restore").await;
+    set_rounds(&app, partial, 1, 10).await;
+    set_rounds(&app, full, 8, 18).await;
+    state
+        .demo_service
+        .rebuild_match_lineups(mid.parse().unwrap())
+        .await
+        .unwrap();
+    let rows = demo_rows(&app, &mid).await;
+    assert!(rows.iter().any(|r| r.1 == a[1] && r.0 == p1), "{rows:?}");
+    assert!(rows.iter().any(|r| r.1 == b[1] && r.0 == p2), "{rows:?}");
+    assert_eq!(rows.len(), 6, "{rows:?}");
+}
+
+/// A first attempt the completed demo replays from round 1 (a restart) does
+/// not count: a player only in it is not in the map's lineup.
+#[tokio::test]
+async fn test_a_restarted_attempt_does_not_count() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (mid, _p1, _p2, partial, full, a, b) =
+        two_demos_of_map_one(&app, &state, "dts-restart").await;
+    set_rounds(&app, partial, 1, 10).await;
+    set_rounds(&app, full, 1, 18).await;
+    state
+        .demo_service
+        .rebuild_match_lineups(mid.parse().unwrap())
+        .await
+        .unwrap();
+    let rows = demo_rows(&app, &mid).await;
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(!rows.iter().any(|r| r.1 == a[1] || r.1 == b[1]), "{rows:?}");
+}
+
+/// With no completed demo of a map, the validator checks all of them: two
+/// partial attempts against a 13-5 claim are reported.
+#[tokio::test]
+async fn test_validator_checks_every_demo_when_none_completed() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (mid, p1, _p2, _partial, full, _a, _b) =
+        two_demos_of_map_one(&app, &state, "dts-val-none").await;
+    sqlx::query(
+        "UPDATE demos SET metadata = metadata || '{\"team1_score\": 9, \"team2_score\": 5, \"total_rounds\": 14}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(full)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    let c = claim(&app, &mid, p1, (13, 5)).await;
+    let outcomes = validator(&state)
+        .validate_match_demos(mid.parse().unwrap(), c.into())
+        .await
+        .unwrap();
+    assert!(
+        !outcomes.is_empty(),
+        "both partial demos are checked: {outcomes:?}"
+    );
+}
+
+/// A dry-run rebuild reports the lineup slots and records that would change
+/// and writes nothing.
+#[tokio::test]
+async fn test_a_dry_run_rebuild_writes_nothing() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, _p2, r1, r2) = scheduled_team_match(&app, "dts-dry", at).await;
+    let map1 = demo(
+        &app,
+        "dts_dry_1.dem",
+        at,
+        ("team_1", 13),
+        ("team_2", 4),
+        &team_players(&r1, &r2, &[0, 1]),
+    )
+    .await;
+    link(&state, map1, &mid, Some(1)).await;
+    complete_and_credit(&app, &state, &mid, p1, at + Duration::hours(2)).await;
+    // The lineup is lost (and the records with it).
+    sqlx::query(
+        "DELETE FROM match_lineup_players mlp USING match_lineups ml \
+         WHERE ml.id = mlp.lineup_id AND ml.match_id = $1::uuid AND mlp.source = 'demo'",
+    )
+    .bind(&mid)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    state
+        .match_record_service
+        .reconcile_match(mid.parse().unwrap(), false)
+        .await
+        .unwrap();
+    let record_before = record_of(&app, r1[0].0).await;
+    let ledger_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM player_match_stats_applied WHERE match_id = $1::uuid AND voided_at IS NULL",
+    )
+    .bind(&mid)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+
+    let admin = create_test_player(&app, "dts_dry_admin").await;
+    let audit = portal_domain::repositories::match_rescue::RescueAudit {
+        admin_id: portal_core::UserId::from(admin.0),
+        reason: "preview".into(),
+    };
+    let preview =
+        portal_api::admin_rescue::rebuild_lineups(&state, mid.parse().unwrap(), &audit, true)
+            .await
+            .unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.lineup_changes.len(), 4, "{preview:?}");
+    assert!(
+        preview
+            .record_changes
+            .iter()
+            .any(|c| c.player_id == r1[0].0.to_string() && c.after.wins == 1),
+        "{preview:?}"
+    );
+
+    assert!(demo_rows(&app, &mid).await.is_empty());
+    assert_eq!(record_of(&app, r1[0].0).await, record_before);
+    let ledger_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM player_match_stats_applied WHERE match_id = $1::uuid AND voided_at IS NULL",
+    )
+    .bind(&mid)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(ledger_after, ledger_before);
+}
+
+fn stats_updater(state: &AppState, app: &TestApp) -> portal_api::state::AppStatsUpdaterAdapter {
+    let pool = app.pool().clone();
+    portal_api::adapters::StatsUpdaterAdapter::new(
+        Arc::new(portal_db::PgTournamentMatchRepository::new(pool.clone())),
+        Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
+        portal_db::GameRepository::new(pool.clone()),
+        portal_domain::services::PlayerGameProfileService::new(Arc::new(
+            portal_db::PgPlayerGameProfileRepository::new(pool),
+        )),
+        state.match_record_service.clone(),
+        Arc::new(portal_plugins::PluginManager::new()),
+    )
+}
+
+/// Complete, reset, replay, complete: the ledger rows are voided by the
+/// reset and revived by the replay, so the match's game stats are applied
+/// once. A completion whose stats step was skipped is caught up by the next
+/// reconciliation.
+#[tokio::test]
+async fn test_a_replayed_match_applies_game_stats_once() {
+    use portal_domain::services::tournament::MatchStatsUpdater;
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let updater = stats_updater(&state, &app);
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-replay", at).await;
+    let map1 = demo(
+        &app,
+        "dts_replay_1.dem",
+        at,
+        ("team_1", 13),
+        ("team_2", 4),
+        &team_players(&r1, &r2, &[0, 1]),
+    )
+    .await;
+    link(&state, map1, &mid, Some(1)).await;
+    let match_id: portal_core::TournamentMatchId = mid.parse().unwrap();
+
+    // Completed, but the stats step never ran: the rows are owed stats.
+    complete_and_credit(&app, &state, &mid, p1, at + Duration::hours(2)).await;
+    assert_eq!(
+        state
+            .match_record_service
+            .pending_game_stats(match_id)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    // The next reconciliation applies them.
+    MatchStatsUpdater::reconcile_match_records(&updater, match_id)
+        .await
+        .unwrap();
+    assert!(
+        state
+            .match_record_service
+            .pending_game_stats(match_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stamp = |app: &TestApp, player: Uuid| {
+        let pool = app.pool().clone();
+        let mid = mid.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT game_stats_applied_at FROM player_match_stats_applied \
+                 WHERE match_id = $1::uuid AND player_id = $2",
+            )
+            .bind(mid)
+            .bind(player)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let applied = stamp(&app, r1[0].0).await;
+    assert!(applied.is_some());
+    assert_eq!(record_of(&app, r1[0].0).await, (1, 1, 0, 1, 1));
+
+    // Reset (as the admin reset from Disputed leaves it): the rows are
+    // voided, not deleted, and stop counting.
+    sqlx::query(
+        "UPDATE tournament_matches SET status = 'in_progress', completed_at = NULL, \
+           winner_registration_id = NULL, loser_registration_id = NULL WHERE id = $1::uuid",
+    )
+    .bind(&mid)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    let reset = MatchStatsUpdater::reconcile_match_records(&updater, match_id).await;
+    reset.unwrap();
+    assert_eq!(ledger_row(&app, &mid, r1[0].0).await, None);
+    assert_eq!(record_of(&app, r1[0].0).await, (0, 0, 0, 0, 0));
+    assert_eq!(stamp(&app, r1[0].0).await, applied);
+
+    // Replayed and completed the other way: the same rows are revived with
+    // the new outcome, and the stats are not applied again.
+    sqlx::query(
+        "UPDATE tournament_matches SET status = 'completed', completed_at = $2, \
+           winner_registration_id = $3, loser_registration_id = $4 WHERE id = $1::uuid",
+    )
+    .bind(&mid)
+    .bind(at + Duration::hours(3))
+    .bind(p2)
+    .bind(p1)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    updater
+        .update_player_stats(match_id, p2.into(), p1.into(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger_row(&app, &mid, r1[0].0).await,
+        Some((Some("loss".into()), Some(p1)))
+    );
+    assert_eq!(record_of(&app, r1[0].0).await, (1, 0, 1, 0, 0));
+    assert_eq!(stamp(&app, r1[0].0).await, applied);
+    assert!(
+        !state
+            .match_record_service
+            .apply_game_stats_once(
+                r1[0].0.into(),
+                get_game_id(app.pool(), "cs2").await.into(),
+                match_id,
+                &json!({})
+            )
+            .await
+            .unwrap()
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM player_match_stats_applied WHERE match_id = $1::uuid",
+    )
+    .bind(&mid)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows, 4);
 }

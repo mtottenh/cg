@@ -22,6 +22,7 @@ use crate::repositories::demo::{
     CreateDemo, CreateDemoMatchLink, CreateDemoPlayer, DemoMatchLinkRepository,
     DemoMatchLinkWithData, DemoPlayerRepository, DemoRepository,
 };
+use crate::repositories::match_lineup::ReplaceDemoGameLineup;
 use crate::repositories::tournament::{MatchLinkCandidate, TournamentMatchRepository};
 
 /// Materializes the authoritative, demo-derived lineup for a match (Phase C).
@@ -55,6 +56,15 @@ pub trait DemoLineupMaterializer: Send + Sync {
         game_number: Option<i32>,
         demos: &[DemoWithPlayers],
     ) -> Result<Option<usize>, DomainError>;
+
+    /// The rows [`Self::materialize_game`] would write, without writing
+    /// them (`None`: the match lacks two participants).
+    async fn plan_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<ReplaceDemoGameLineup>, DomainError>;
 
     /// Delete every demo lineup row of one map of the match (`None`: the
     /// unnumbered rows). Returns the rows deleted.
@@ -211,17 +221,7 @@ where
             return Ok(0);
         };
         for _ in 0..MAP_REBUILD_ATTEMPTS {
-            let mut demos = Vec::new();
-            for link in self.link_repo.find_by_match(match_id).await? {
-                if link.game_number != Some(game_number) {
-                    continue;
-                }
-                let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
-                    continue;
-                };
-                let players = self.player_repo.find_by_demo(demo.id).await?;
-                demos.push(DemoWithPlayers { demo, players });
-            }
+            let demos = self.map_demos(match_id, game_number).await?;
             if let Some(placed) = materializer
                 .materialize_game(match_id, Some(game_number), &demos)
                 .await?
@@ -232,6 +232,59 @@ where
         Err(DomainError::conflict(format!(
             "Map {game_number} of match {match_id} kept changing its demos; lineup not rebuilt"
         )))
+    }
+
+    /// Every demo linked to one numbered map of the match, with its players.
+    async fn map_demos(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: i32,
+    ) -> Result<Vec<DemoWithPlayers>, DomainError> {
+        let mut demos = Vec::new();
+        for link in self.link_repo.find_by_match(match_id).await? {
+            if link.game_number != Some(game_number) {
+                continue;
+            }
+            let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
+                continue;
+            };
+            let players = self.player_repo.find_by_demo(demo.id).await?;
+            demos.push(DemoWithPlayers { demo, players });
+        }
+        Ok(demos)
+    }
+
+    /// The rows [`Self::rebuild_match_lineups`] would write, one plan per
+    /// numbered map (from all of its demos) and per unnumbered link, without
+    /// writing anything. For a dry run of the rebuild.
+    pub async fn plan_match_lineups(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<ReplaceDemoGameLineup>, DomainError> {
+        let Some(materializer) = self.lineup_materializer.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let links = self.link_repo.find_by_match(match_id).await?;
+        let mut numbered: Vec<i32> = links.iter().filter_map(|l| l.game_number).collect();
+        numbered.sort_unstable();
+        numbered.dedup();
+        let mut plans = Vec::new();
+        for game in numbered {
+            let demos = self.map_demos(match_id, game).await?;
+            plans.extend(materializer.plan_game(match_id, Some(game), &demos).await?);
+        }
+        for link in links.iter().filter(|l| l.game_number.is_none()) {
+            let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
+                continue;
+            };
+            let players = self.player_repo.find_by_demo(demo.id).await?;
+            if !players.iter().any(|p| p.player_id.is_some()) {
+                continue;
+            }
+            let demos = [DemoWithPlayers { demo, players }];
+            plans.extend(materializer.plan_game(match_id, None, &demos).await?);
+        }
+        Ok(plans)
     }
 
     /// Rebuild the unnumbered (`game_number = NULL`) demo lineup rows of a

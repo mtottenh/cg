@@ -4,24 +4,35 @@
 use async_trait::async_trait;
 use portal_core::{DomainError, GameId, PlayerId, TournamentMatchId};
 
-use crate::entities::player_match_record::{MatchRecordsReconciliation, PlayerRecordChange};
+use crate::entities::player_match_record::{
+    LineupRebuildPreview, MatchRecordsReconciliation, PlayerRecordChange,
+};
+use crate::repositories::match_lineup::ReplaceDemoGameLineup;
 
 /// Ledger and derived-record persistence.
 #[async_trait]
 pub trait PlayerMatchRecordRepository: Send + Sync {
     /// Reconcile the ledger rows of each match with its current lineups and
     /// result ([`crate::entities::player_match_record::intended_match_records`])
-    /// and recompute the record of every player whose rows were touched or
-    /// who is credited, all in ONE transaction under each match's lineup
-    /// lock (so a lineup written meanwhile is reconciled by its writer
-    /// afterwards). `dry_run` rolls it back and reports what would change.
-    /// Matches are processed in the order given; the result has one entry
-    /// per match.
+    /// and recompute the record of every player whose rows changed. Each
+    /// match runs in its own transaction under its lineup lock (so a lineup
+    /// written meanwhile is reconciled by its writer afterwards). Rows are
+    /// never deleted: a row no longer intended is voided and revived when it
+    /// is intended again. `dry_run` runs all of them in one transaction it
+    /// rolls back, reporting the combined change. One result per match, in
+    /// the order given.
     async fn reconcile_matches(
         &self,
         match_ids: &[TournamentMatchId],
         dry_run: bool,
     ) -> Result<Vec<MatchRecordsReconciliation>, DomainError>;
+
+    /// The match's credited players whose game stats have not been applied
+    /// (live ledger rows with no `game_stats_applied_at`).
+    async fn pending_game_stats(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<PlayerId>, DomainError>;
 
     /// Recompute one player's record for one game from their ledger rows.
     async fn reconcile_player(
@@ -43,6 +54,16 @@ pub trait PlayerMatchRecordRepository: Send + Sync {
         match_id: TournamentMatchId,
         stats: &serde_json::Value,
     ) -> Result<bool, DomainError>;
+
+    /// Preview a rebuild of the match's demo lineups: write `plans` (each
+    /// map's planned rows, as the rebuild would), prune maps no link stands
+    /// for, reconcile the match's records — all in one transaction that is
+    /// rolled back. Reports the lineup rows and records that would change.
+    async fn preview_lineup_rebuild(
+        &self,
+        match_id: TournamentMatchId,
+        plans: Vec<ReplaceDemoGameLineup>,
+    ) -> Result<LineupRebuildPreview, DomainError>;
 
     /// Every match the ledger could need reconciling for: completed matches
     /// and matches with ledger rows, oldest completion first.

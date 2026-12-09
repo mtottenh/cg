@@ -903,20 +903,120 @@ pub async fn reload_server(
 /// Result of rebuilding a match's lineups from its demos.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct LineupRebuildResponse {
-    /// Maps (linked demos) that had players resolved to accounts.
+    /// Maps (linked demos) that had players resolved to accounts. In a dry
+    /// run: the map plans that would be written.
     pub maps: usize,
     /// Players placed in a lineup, summed over maps.
     pub players: usize,
+    /// Nothing was written: the changes below are what a rebuild would do.
+    pub dry_run: bool,
+    /// Lineup slots that would change (dry run only).
+    pub lineup_changes: Vec<LineupSlotChange>,
+    /// Player records that would change (dry run only).
+    pub record_changes: Vec<RecordChange>,
+}
+
+/// One player's demo-lineup slot on one map, before and after.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LineupSlotChange {
+    pub player_id: String,
+    /// The map (`null`: the unnumbered rows).
+    pub game_number: Option<i32>,
+    /// The registration the player is in the lineup for (`null`: not in it).
+    pub before_registration_id: Option<String>,
+    pub after_registration_id: Option<String>,
+}
+
+/// A player's win/loss record for one game.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RecordSummary {
+    pub matches_played: i32,
+    pub wins: i32,
+    pub losses: i32,
+    pub draws: i32,
+    pub win_streak: i32,
+    pub best_win_streak: i32,
+}
+
+impl From<portal_domain::entities::player_match_record::PlayerRecord> for RecordSummary {
+    fn from(r: portal_domain::entities::player_match_record::PlayerRecord) -> Self {
+        Self {
+            matches_played: r.matches_played,
+            wins: r.wins,
+            losses: r.losses,
+            draws: r.draws,
+            win_streak: r.win_streak,
+            best_win_streak: r.best_win_streak,
+        }
+    }
+}
+
+/// A player's record before and after.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RecordChange {
+    pub player_id: String,
+    pub game_id: String,
+    pub before: RecordSummary,
+    pub after: RecordSummary,
 }
 
 /// Rebuild the demo-derived lineups of a match from every demo linked to it.
-/// Replaces each map's demo rows; declared lineups are untouched.
+///
+/// Replaces each map's demo rows; declared lineups are untouched. The match's
+/// player records are reconciled as each map is written.
+///
+/// `dry_run`: plan every map's rows as the rebuild would, then write them,
+/// prune, and reconcile the records inside one transaction that is rolled
+/// back, reporting the lineup slots and player records that would change.
 pub async fn rebuild_lineups(
     state: &AppState,
     match_id: TournamentMatchId,
     audit: &RescueAudit,
+    dry_run: bool,
 ) -> Result<LineupRebuildResponse, ApiError> {
     load_match(state, match_id).await?;
+    if dry_run {
+        let plans = state.demo_service.plan_match_lineups(match_id).await?;
+        let maps = plans.len();
+        let players = plans
+            .iter()
+            .flat_map(|p| p.sides.iter())
+            .map(|(_, ps)| ps.len())
+            .sum();
+        let preview = state
+            .match_record_service
+            .preview_lineup_rebuild(match_id, plans)
+            .await?;
+        tracing::info!(%match_id, admin_id = %audit.admin_id, reason = %audit.reason,
+            lineup_changes = preview.lineup.len(), "Admin previewed a lineup rebuild");
+        return Ok(LineupRebuildResponse {
+            maps,
+            players,
+            dry_run: true,
+            lineup_changes: preview
+                .lineup
+                .into_iter()
+                .map(|c| LineupSlotChange {
+                    player_id: c.player_id.to_string(),
+                    game_number: c.game_number,
+                    before_registration_id: c.before.map(|r| r.to_string()),
+                    after_registration_id: c.after.map(|r| r.to_string()),
+                })
+                .collect(),
+            record_changes: preview
+                .records
+                .players
+                .into_iter()
+                .filter(portal_domain::entities::player_match_record::PlayerRecordChange::changed)
+                .map(|c| RecordChange {
+                    player_id: c.player_id.to_string(),
+                    game_id: c.game_id.to_string(),
+                    before: c.before.into(),
+                    after: c.after.into(),
+                })
+                .collect(),
+        });
+    }
     let (maps, players) = state.demo_service.rebuild_match_lineups(match_id).await?;
     tracing::info!(
         %match_id,
@@ -926,7 +1026,13 @@ pub async fn rebuild_lineups(
         players,
         "Admin rebuilt match lineups from demos"
     );
-    Ok(LineupRebuildResponse { maps, players })
+    Ok(LineupRebuildResponse {
+        maps,
+        players,
+        dry_run: false,
+        lineup_changes: Vec::new(),
+        record_changes: Vec::new(),
+    })
 }
 
 /// Result of re-running a match's completion.

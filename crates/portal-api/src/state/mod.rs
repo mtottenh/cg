@@ -53,6 +53,7 @@ use portal_db::{
     PgVetoDelegateRepository, PgVetoLobbyMessageRepository, PgVetoSessionRepository,
     RoleRepository, StatsRepository,
 };
+use portal_domain::services::MatchRecordReconciler;
 use portal_domain::services::{
     AwardService, BanService, DemoService, DiscoveredMatchService, LeagueSeasonParticipantService,
     LeagueSeasonService, LeagueService, LeagueTeamInvitationService, LeagueTeamService,
@@ -727,6 +728,17 @@ impl AppState {
 
         let match_lineup_repo = Arc::new(PgMatchLineupRepository::new(db_pool.clone()));
         let demo_side_evidence_repo = Arc::new(PgDemoSideEvidenceRepository::new(db_pool.clone()));
+        // Keeps the profile records: completion's stats step, and the
+        // reconciler every lineup or result change calls.
+        let stats_updater_adapter = Arc::new(StatsUpdaterAdapter::new(
+            Arc::clone(&tournament_match_repo),
+            Arc::clone(&tournament_repo),
+            Arc::new(PgDemoMatchLinkRepository::new(db_pool.clone())),
+            game_repo.clone(),
+            player_game_profile_service.clone(),
+            match_record_service.clone(),
+            Arc::clone(&plugin_manager),
+        ));
         let lineup_service = LineupService::new(
             Arc::clone(&match_lineup_repo),
             Arc::clone(&tournament_match_repo),
@@ -735,8 +747,10 @@ impl AppState {
             Arc::clone(&demo_side_evidence_repo),
         )
         // A lineup built or rebuilt after completion corrects the players'
-        // win/loss records.
-        .with_record_reconciler(Arc::new(match_record_service.clone()));
+        // win/loss records (and applies game stats still owed).
+        .with_record_reconciler(
+            Arc::clone(&stats_updater_adapter) as Arc<dyn MatchRecordReconciler>
+        );
 
         let schedule_proposal_repo = Arc::new(PgScheduleProposalRepository::new(db_pool.clone()));
         let scheduling_service = SchedulingService::new(
@@ -1060,15 +1074,7 @@ impl AppState {
         ));
         let review_creator_adapter =
             Arc::new(ReviewCreatorAdapter::new(result_review_service.clone()));
-        let stats_updater_adapter = Arc::new(StatsUpdaterAdapter::new(
-            Arc::clone(&tournament_match_repo),
-            Arc::clone(&tournament_repo),
-            Arc::clone(&demo_match_link_repo),
-            game_repo.clone(),
-            player_game_profile_service.clone(),
-            match_record_service.clone(),
-            Arc::clone(&plugin_manager),
-        ));
+
         let match_completion_saga = MatchCompletionSaga::new(
             Arc::clone(&tournament_match_repo),
             Arc::clone(&tournament_bracket_repo),

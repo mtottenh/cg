@@ -11,6 +11,7 @@ use crate::entities::demo::{Demo, DemoPlayer};
 use crate::entities::demo_sides::{
     DemoSideFacts, DemoSidePlayer, DemoSideResolution, resolve_demo_team_sides,
 };
+use crate::entities::map_result::MapWinRules;
 use crate::repositories::demo_sides::DemoSideEvidenceRepository;
 
 /// Resolves which registration side each of a demo's teams played for.
@@ -48,6 +49,32 @@ impl<R: DemoSideEvidenceRepository> DemoSideResolver<R> {
             return Ok(None);
         };
         Ok(Some(resolve_with_facts(&facts, demo, players, game_number)))
+    }
+
+    /// [`Self::resolve`], plus the round rules the demo's map was played
+    /// under: the `cvars` of the reservation that played it (MatchZy's
+    /// defaults when none is known; `None` when its cvars are not
+    /// understood, see [`MapWinRules::from_cvars`]).
+    pub async fn resolve_with_rules(
+        &self,
+        match_id: TournamentMatchId,
+        demo: &Demo,
+        players: &[DemoPlayer],
+        game_number: Option<i32>,
+    ) -> Result<Option<(DemoSideResolution, Option<MapWinRules>)>, DomainError> {
+        let Some(facts) = self.repo.load_facts(match_id, Some(demo.id)).await? else {
+            return Ok(None);
+        };
+        let demo_at = demo.metadata.as_ref().and_then(|m| m.match_date);
+        let cvars = facts
+            .played_reservations(demo_at)
+            .first()
+            .and_then(|r| r.match_config.as_ref())
+            .and_then(|config| config.get("cvars"));
+        Ok(Some((
+            resolve_with_facts(&facts, demo, players, game_number),
+            MapWinRules::from_cvars(cvars),
+        )))
     }
 }
 

@@ -258,7 +258,7 @@ pub struct MatchRecordsReconciliation {
     pub match_id: Option<TournamentMatchId>,
     /// The match is under dispute: its rows were left alone.
     pub left_alone: bool,
-    /// Ledger rows added, changed (outcome or side) and removed.
+    /// Ledger rows added (or revived), changed (outcome or side) and voided.
     pub added: usize,
     pub changed: usize,
     pub removed: usize,
@@ -266,6 +266,24 @@ pub struct MatchRecordsReconciliation {
     pub records: Vec<MatchRecord>,
     /// Every player whose record was recomputed.
     pub players: Vec<PlayerRecordChange>,
+}
+
+/// One player's demo-lineup slot on one map, before and after a rebuild
+/// (`None`: no row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineupRowChange {
+    pub player_id: PlayerId,
+    pub game_number: Option<i32>,
+    pub before: Option<TournamentRegistrationId>,
+    pub after: Option<TournamentRegistrationId>,
+}
+
+/// What rebuilding a match's demo lineups would do: the lineup rows that
+/// change, and the record reconciliation that follows.
+#[derive(Debug, Clone, Default)]
+pub struct LineupRebuildPreview {
+    pub lineup: Vec<LineupRowChange>,
+    pub records: MatchRecordsReconciliation,
 }
 
 #[cfg(test)]

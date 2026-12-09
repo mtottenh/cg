@@ -11,8 +11,10 @@ use async_trait::async_trait;
 use portal_core::{DomainError, GameId, PlayerId, TournamentMatchId, TournamentRegistrationId};
 use portal_db::GameRepository;
 use portal_domain::entities::demo::{Demo, DemoPlayer, ParsedDemoMetadata};
+use portal_domain::entities::player_match_record::MatchRecordsReconciliation;
 use portal_domain::repositories::demo::DemoMatchLinkRepository;
 use portal_domain::repositories::tournament::{TournamentMatchRepository, TournamentRepository};
+use portal_domain::services::MatchRecordReconciler;
 use portal_domain::services::tournament::MatchStatsUpdater;
 use portal_plugins::PluginManager;
 use portal_plugins::types::{DemoData, DemoPlayerData, MatchData};
@@ -97,6 +99,89 @@ fn build_demo_data(
     }
 }
 
+impl<TMR, TR, DMLR> StatsUpdaterAdapter<TMR, TR, DMLR>
+where
+    TMR: TournamentMatchRepository + 'static,
+    TR: TournamentRepository + 'static,
+    DMLR: DemoMatchLinkRepository + 'static,
+{
+    /// Reconcile the match's records, then apply the match's cumulative
+    /// game stats to every credited player still owed them. Who is credited
+    /// with which outcome is derived from the match row and its lineups (the
+    /// registration's own player when it has no lineup), and the profile
+    /// counters are recomputed from the ledger — never bumped blindly, so a
+    /// later lineup or result change corrects them. A completion whose
+    /// stats step failed is caught up by the next reconciliation.
+    pub async fn reconcile_and_apply(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<MatchRecordsReconciliation, DomainError> {
+        let reconciled = self.record_service.reconcile_match(match_id, false).await?;
+        self.apply_pending_game_stats(match_id).await?;
+        Ok(reconciled)
+    }
+
+    /// Apply the match's game stats to its credited players whose ledger row
+    /// has not had them yet. Returns how many were applied.
+    async fn apply_pending_game_stats(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<usize, DomainError> {
+        let pending = self.record_service.pending_game_stats(match_id).await?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let match_ = self
+            .match_repo
+            .find_by_id(match_id)
+            .await?
+            .ok_or(DomainError::TournamentMatchNotFound(match_id))?;
+        let tournament = self
+            .tournament_repo
+            .find_by_id(match_.tournament_id)
+            .await?
+            .ok_or(DomainError::TournamentNotFound(match_.tournament_id))?;
+        // Stats separation: PUG results never touch player_game_profiles
+        // (the reconciliation credits nobody in a PUG either). PUG stats are
+        // served from demo_players rows via demos.category = 'pug'.
+        if tournament.kind == portal_core::types::TournamentKind::Pug {
+            return Ok(0);
+        }
+        let game_id = tournament.game_id;
+        let plugin = self
+            .game_repo
+            .find_by_id(game_id.as_uuid())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|game| self.plugin_manager.get(&game.plugin_id));
+        let match_data = if let Some(ref plugin) = plugin {
+            self.try_build_match_data(match_id, game_id, plugin.as_ref())
+                .await
+        } else {
+            None
+        };
+        if match_data.is_none() {
+            debug!(match_id = %match_id, "No demo data available — game stats left as they are");
+        }
+        let mut applied = 0;
+        for player_id in pending {
+            let new_stats = self
+                .calculate_new_stats(player_id, game_id, &plugin, &match_data)
+                .await;
+            if self
+                .record_service
+                .apply_game_stats_once(player_id, game_id, match_id, &new_stats)
+                .await?
+            {
+                applied += 1;
+                debug!(player_id = %player_id, game_id = %game_id, "Applied match game stats");
+            }
+        }
+        Ok(applied)
+    }
+}
+
 #[async_trait]
 impl<TMR, TR, DMLR> MatchStatsUpdater for StatsUpdaterAdapter<TMR, TR, DMLR>
 where
@@ -111,60 +196,7 @@ where
         loser_registration_id: TournamentRegistrationId,
         _is_forfeit: bool,
     ) -> Result<(), DomainError> {
-        // 1. Get the match to find tournament_id
-        let match_ = self
-            .match_repo
-            .find_by_id(match_id)
-            .await?
-            .ok_or(DomainError::TournamentMatchNotFound(match_id))?;
-
-        // 2. Get the tournament to find game_id
-        let tournament = self
-            .tournament_repo
-            .find_by_id(match_.tournament_id)
-            .await?
-            .ok_or(DomainError::TournamentNotFound(match_.tournament_id))?;
-
-        // Stats separation: PUG results never touch player_game_profiles or
-        // ratings. The player_match_stats_applied ledger stays empty for
-        // PUGs, so a future scoped backfill remains possible. PUG stats are
-        // served from demo_players rows via demos.category = 'pug'.
-        if tournament.kind == portal_core::types::TournamentKind::Pug {
-            tracing::debug!(%match_id, "skipping profile stats for PUG match");
-            return Ok(());
-        }
-
-        let game_id = tournament.game_id;
-
-        // 3. Look up the plugin for this game
-        let plugin = self
-            .game_repo
-            .find_by_id(game_id.as_uuid())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|game| self.plugin_manager.get(&game.plugin_id));
-
-        // 4. Try to build MatchData from demo data via the plugin
-        let match_data = if let Some(ref plugin) = plugin {
-            self.try_build_match_data(match_id, game_id, plugin.as_ref())
-                .await
-        } else {
-            None
-        };
-
-        if match_data.is_some() {
-            debug!(match_id = %match_id, "Using demo data for plugin-based stats calculation");
-        } else {
-            debug!(match_id = %match_id, "No demo data available — updating counters only");
-        }
-
-        // 5. Reconcile the match's records: who is credited with which
-        // outcome is derived from the match row and its lineups (the
-        // registration's own player when it has no lineup), and the profile
-        // counters are recomputed from the ledger — never bumped blindly, so
-        // a later lineup or result change corrects them.
-        let reconciled = self.record_service.reconcile_match(match_id, false).await?;
+        let reconciled = self.reconcile_and_apply(match_id).await?;
         if reconciled.records.is_empty() {
             warn!(
                 match_id = %match_id,
@@ -174,19 +206,6 @@ where
                 "No credited players — no lineup and no individual registration player"
             );
         }
-
-        // 6. The cumulative game stats, applied once per credited player.
-        for record in &reconciled.records {
-            let new_stats = self
-                .calculate_new_stats(record.player_id, game_id, &plugin, &match_data)
-                .await;
-            self.record_service
-                .apply_game_stats_once(record.player_id, game_id, match_id, &new_stats)
-                .await?;
-            debug!(player_id = %record.player_id, game_id = %game_id,
-                outcome = %record.outcome, "Updated player stats");
-        }
-
         Ok(())
     }
 
@@ -194,10 +213,22 @@ where
         &self,
         match_id: TournamentMatchId,
     ) -> Result<(), DomainError> {
-        self.record_service
-            .reconcile_match(match_id, false)
-            .await
-            .map(|_| ())
+        self.reconcile_and_apply(match_id).await.map(|_| ())
+    }
+}
+
+#[async_trait]
+impl<TMR, TR, DMLR> MatchRecordReconciler for StatsUpdaterAdapter<TMR, TR, DMLR>
+where
+    TMR: TournamentMatchRepository + 'static,
+    TR: TournamentRepository + 'static,
+    DMLR: DemoMatchLinkRepository + 'static,
+{
+    async fn reconcile_match_records(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<MatchRecordsReconciliation, DomainError> {
+        self.reconcile_and_apply(match_id).await
     }
 }
 

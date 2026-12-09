@@ -9,17 +9,20 @@ use chrono::{DateTime, Utc};
 use portal_core::types::{TournamentKind, TournamentMatchStatus};
 use portal_core::{DomainError, GameId, PlayerId, TournamentMatchId, TournamentRegistrationId};
 use portal_domain::entities::player_match_record::{
-    CreditedSide, IntendedRecords, LedgerEntry, MatchOutcome, MatchRecord, MatchRecordFacts,
-    MatchRecordsReconciliation, PlayerRecord, PlayerRecordChange, derive_player_record,
-    intended_match_records, players_on_both_sides,
+    CreditedSide, IntendedRecords, LedgerEntry, LineupRebuildPreview, LineupRowChange,
+    MatchOutcome, MatchRecord, MatchRecordFacts, MatchRecordsReconciliation, PlayerRecord,
+    PlayerRecordChange, derive_player_record, intended_match_records, players_on_both_sides,
 };
+use portal_domain::repositories::match_lineup::ReplaceDemoGameLineup;
 use portal_domain::repositories::player_match_record::PlayerMatchRecordRepository;
 use sqlx::{Postgres, Transaction};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::DbPool;
-use crate::adapters::match_lineup::{credited_lineup_players, lock_match_demo_lineups};
+use crate::adapters::match_lineup::{
+    credited_lineup_players, lock_match_demo_lineups, prune_demo_games_in_tx, write_demo_game_in_tx,
+};
 
 /// PostgreSQL implementation of [`PlayerMatchRecordRepository`].
 #[derive(Clone)]
@@ -41,8 +44,15 @@ fn internal(e: sqlx::Error) -> DomainError {
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
-/// A match's ledger row: (player, registration, outcome, completion time).
-type LedgerRow = (Uuid, Option<Uuid>, Option<String>, Option<DateTime<Utc>>);
+/// A match's ledger row: (player, registration, outcome, completion time,
+/// voided).
+type LedgerRow = (
+    Uuid,
+    Option<Uuid>,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    bool,
+);
 
 /// The match's facts, read inside the transaction (after its lock).
 async fn load_facts(
@@ -192,7 +202,7 @@ async fn recompute_player(
         FROM player_match_stats_applied a
         JOIN tournament_matches m ON m.id = a.match_id
         JOIN tournaments t ON t.id = m.tournament_id
-        WHERE a.player_id = $1 AND t.game_id = $2
+        WHERE a.player_id = $1 AND t.game_id = $2 AND a.voided_at IS NULL
         ",
     )
     .bind(player_id)
@@ -242,6 +252,27 @@ async fn recompute_player(
     Ok(record)
 }
 
+/// The match's demo-lineup slots: (player, map) -> registration.
+async fn demo_slots(
+    tx: &mut Tx<'_>,
+    match_id: TournamentMatchId,
+) -> Result<BTreeMap<(Uuid, Option<i32>), Uuid>, DomainError> {
+    let rows: Vec<(Uuid, Option<i32>, Uuid)> = sqlx::query_as(
+        r"
+        SELECT mlp.player_id, mlp.game_number, ml.registration_id
+        FROM match_lineup_players mlp
+        JOIN match_lineups ml ON ml.id = mlp.lineup_id
+        WHERE ml.match_id = $1 AND mlp.source = 'demo'
+        ORDER BY ml.registration_id
+        ",
+    )
+    .bind(match_id.as_uuid())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(internal)?;
+    Ok(rows.into_iter().map(|(p, g, r)| ((p, g), r)).collect())
+}
+
 /// Reconcile one match inside `tx`.
 async fn reconcile_in_tx(
     tx: &mut Tx<'_>,
@@ -269,7 +300,8 @@ async fn reconcile_in_tx(
 
     let existing: Vec<LedgerRow> = sqlx::query_as(
         r"
-            SELECT player_id, registration_id, outcome, match_completed_at
+            SELECT player_id, registration_id, outcome, match_completed_at,
+                   voided_at IS NOT NULL
             FROM player_match_stats_applied
             WHERE match_id = $1
             FOR UPDATE
@@ -280,22 +312,34 @@ async fn reconcile_in_tx(
     .await
     .map_err(internal)?;
 
-    let mut affected: BTreeSet<Uuid> = existing.iter().map(|(p, ..)| *p).collect();
-    affected.extend(intended.iter().map(|r| r.player_id.as_uuid()));
+    let want: BTreeMap<Uuid, &MatchRecord> = intended
+        .iter()
+        .map(|r| (r.player_id.as_uuid(), r))
+        .collect();
+    // Players whose rows change: a live row no longer intended, an intended
+    // player without a live row, or a live row whose record differs.
+    let mut affected: BTreeSet<Uuid> = BTreeSet::new();
+    for (player, _, _, _, voided) in &existing {
+        if !*voided || want.contains_key(player) {
+            affected.insert(*player);
+        }
+    }
+    affected.extend(want.keys().copied());
     if affected.is_empty() {
         return Ok(result);
     }
     let before = lock_profiles(tx, facts.game_id, &affected).await?;
 
-    let want: BTreeMap<Uuid, &MatchRecord> = intended
-        .iter()
-        .map(|r| (r.player_id.as_uuid(), r))
-        .collect();
-    for (player, registration, outcome, completed_at) in &existing {
+    for (player, registration, outcome, completed_at, voided) in &existing {
         match want.get(player) {
+            None if *voided => {}
             None => {
+                // Never deleted: the row keeps its game_stats_applied_at, so
+                // a replayed result reviving it does not apply the game
+                // stats a second time.
                 sqlx::query(
-                    "DELETE FROM player_match_stats_applied WHERE match_id = $1 AND player_id = $2",
+                    "UPDATE player_match_stats_applied SET voided_at = NOW() \
+                     WHERE match_id = $1 AND player_id = $2",
                 )
                 .bind(match_id.as_uuid())
                 .bind(player)
@@ -305,14 +349,14 @@ async fn reconcile_in_tx(
                 result.removed += 1;
             }
             Some(r) => {
-                let same = *registration == Some(r.registration_id.as_uuid())
-                    && outcome.as_deref() == Some(r.outcome.as_str())
-                    && *completed_at == facts.completed_at;
-                if !same {
+                let same_record = *registration == Some(r.registration_id.as_uuid())
+                    && outcome.as_deref() == Some(r.outcome.as_str());
+                if *voided || !same_record || *completed_at != facts.completed_at {
                     sqlx::query(
                         r"
                         UPDATE player_match_stats_applied
-                        SET registration_id = $3, outcome = $4, match_completed_at = $5
+                        SET registration_id = $3, outcome = $4, match_completed_at = $5,
+                            voided_at = NULL
                         WHERE match_id = $1 AND player_id = $2
                         ",
                     )
@@ -326,9 +370,9 @@ async fn reconcile_in_tx(
                     .map_err(internal)?;
                     // A backfilled row learning its completion time is not
                     // a change of record.
-                    if *registration != Some(r.registration_id.as_uuid())
-                        || outcome.as_deref() != Some(r.outcome.as_str())
-                    {
+                    if *voided {
+                        result.added += 1;
+                    } else if !same_record {
                         result.changed += 1;
                     }
                 }
@@ -378,17 +422,45 @@ impl PlayerMatchRecordRepository for PgPlayerMatchRecordRepository {
         match_ids: &[TournamentMatchId],
         dry_run: bool,
     ) -> Result<Vec<MatchRecordsReconciliation>, DomainError> {
-        let mut tx = self.pool.begin().await.map_err(internal)?;
         let mut results = Vec::with_capacity(match_ids.len());
-        for &match_id in match_ids {
-            results.push(reconcile_in_tx(&mut tx, match_id).await?);
-        }
         if dry_run {
+            // One transaction, rolled back: the preview shows the combined
+            // effect on a player of several matches. It holds every match's
+            // locks until the end, so a live reconciliation can deadlock with
+            // it; Postgres then aborts one of them (re-run the preview).
+            let mut tx = self.pool.begin().await.map_err(internal)?;
+            for &match_id in match_ids {
+                results.push(reconcile_in_tx(&mut tx, match_id).await?);
+            }
             tx.rollback().await.map_err(internal)?;
         } else {
-            tx.commit().await.map_err(internal)?;
+            // Each match in its own transaction, in the usual lock order
+            // (match lineup lock, its ledger rows, its players' profiles).
+            for &match_id in match_ids {
+                let mut tx = self.pool.begin().await.map_err(internal)?;
+                results.push(reconcile_in_tx(&mut tx, match_id).await?);
+                tx.commit().await.map_err(internal)?;
+            }
         }
         Ok(results)
+    }
+
+    async fn pending_game_stats(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<PlayerId>, DomainError> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            r"
+            SELECT player_id FROM player_match_stats_applied
+            WHERE match_id = $1 AND voided_at IS NULL AND game_stats_applied_at IS NULL
+            ORDER BY player_id
+            ",
+        )
+        .bind(match_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(ids.into_iter().map(PlayerId::from).collect())
     }
 
     async fn reconcile_player(
@@ -429,6 +501,7 @@ impl PlayerMatchRecordRepository for PgPlayerMatchRecordRepository {
             r"
             UPDATE player_match_stats_applied SET game_stats_applied_at = NOW()
             WHERE player_id = $1 AND match_id = $2 AND game_stats_applied_at IS NULL
+              AND voided_at IS NULL
             ",
         )
         .bind(player_id.as_uuid())
@@ -454,6 +527,39 @@ impl PlayerMatchRecordRepository for PgPlayerMatchRecordRepository {
         }
         tx.commit().await.map_err(internal)?;
         Ok(claimed)
+    }
+
+    async fn preview_lineup_rebuild(
+        &self,
+        match_id: TournamentMatchId,
+        plans: Vec<ReplaceDemoGameLineup>,
+    ) -> Result<LineupRebuildPreview, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        lock_match_demo_lineups(&mut tx, match_id).await?;
+        let before = demo_slots(&mut tx, match_id).await?;
+        for plan in &plans {
+            write_demo_game_in_tx(&mut tx, plan, false).await?;
+        }
+        prune_demo_games_in_tx(&mut tx, match_id).await?;
+        let after = demo_slots(&mut tx, match_id).await?;
+        let records = reconcile_in_tx(&mut tx, match_id).await?;
+        tx.rollback().await.map_err(internal)?;
+
+        let mut keys: BTreeSet<(Uuid, Option<i32>)> = before.keys().copied().collect();
+        keys.extend(after.keys().copied());
+        let lineup = keys
+            .into_iter()
+            .filter_map(|key| {
+                let (b, a) = (before.get(&key).copied(), after.get(&key).copied());
+                (b != a).then(|| LineupRowChange {
+                    player_id: PlayerId::from(key.0),
+                    game_number: key.1,
+                    before: b.map(TournamentRegistrationId::from),
+                    after: a.map(TournamentRegistrationId::from),
+                })
+            })
+            .collect();
+        Ok(LineupRebuildPreview { lineup, records })
     }
 
     async fn list_reconcilable_matches(&self) -> Result<Vec<TournamentMatchId>, DomainError> {

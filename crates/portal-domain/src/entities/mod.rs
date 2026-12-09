@@ -20,6 +20,7 @@ pub mod game_server;
 pub mod game_server_update;
 pub mod league;
 pub mod league_team;
+pub mod map_result;
 pub mod match_lifecycle;
 pub mod match_lineup;
 pub mod notification;

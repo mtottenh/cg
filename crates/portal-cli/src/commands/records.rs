@@ -100,8 +100,9 @@ impl RecordsCommand {
                         .map(TournamentMatchId::from)
                         .collect()
                 };
-                // One transaction for all of them, so a dry run shows the
-                // combined effect on players in several matches.
+                // Each match commits in its own transaction; a dry run runs
+                // them all in one it rolls back, so it shows the combined
+                // effect on players in several matches.
                 let results = service
                     .reconcile_matches(&ids, *dry_run)
                     .await

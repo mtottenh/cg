@@ -10,7 +10,10 @@ use async_trait::async_trait;
 use portal_core::{DomainError, GameId, PlayerId, TournamentMatchId};
 use tracing::{info, instrument, warn};
 
-use crate::entities::player_match_record::{MatchRecordsReconciliation, PlayerRecordChange};
+use crate::entities::player_match_record::{
+    LineupRebuildPreview, MatchRecordsReconciliation, PlayerRecordChange,
+};
+use crate::repositories::match_lineup::ReplaceDemoGameLineup;
 use crate::repositories::player_match_record::PlayerMatchRecordRepository;
 
 /// Reconciles a match's records after anything that can change who played
@@ -76,6 +79,14 @@ impl<R: PlayerMatchRecordRepository> MatchRecordService<R> {
         self.repo.reconcile_matches(match_ids, dry_run).await
     }
 
+    /// The match's credited players still owed its game stats.
+    pub async fn pending_game_stats(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<Vec<PlayerId>, DomainError> {
+        self.repo.pending_game_stats(match_id).await
+    }
+
     /// Recompute one player's record for one game from the ledger.
     pub async fn reconcile_player_record(
         &self,
@@ -99,6 +110,15 @@ impl<R: PlayerMatchRecordRepository> MatchRecordService<R> {
         self.repo
             .apply_game_stats_once(player_id, game_id, match_id, stats)
             .await
+    }
+
+    /// Preview a lineup rebuild from planned rows (see the repository).
+    pub async fn preview_lineup_rebuild(
+        &self,
+        match_id: TournamentMatchId,
+        plans: Vec<ReplaceDemoGameLineup>,
+    ) -> Result<LineupRebuildPreview, DomainError> {
+        self.repo.preview_lineup_rebuild(match_id, plans).await
     }
 
     /// Every match whose records could need reconciling.

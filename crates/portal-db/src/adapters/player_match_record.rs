@@ -14,7 +14,9 @@ use portal_domain::entities::player_match_record::{
     PlayerRecordChange, derive_player_record, intended_match_records, players_on_both_sides,
 };
 use portal_domain::repositories::match_lineup::ReplaceDemoGameLineup;
-use portal_domain::repositories::player_match_record::PlayerMatchRecordRepository;
+use portal_domain::repositories::player_match_record::{
+    GameStatsCalculator, PlayerMatchRecordRepository,
+};
 use sqlx::{Postgres, Transaction};
 use tracing::warn;
 use uuid::Uuid;
@@ -494,39 +496,68 @@ impl PlayerMatchRecordRepository for PgPlayerMatchRecordRepository {
         player_id: PlayerId,
         game_id: GameId,
         match_id: TournamentMatchId,
-        stats: &serde_json::Value,
+        calculate: &GameStatsCalculator<'_>,
     ) -> Result<bool, DomainError> {
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        let claimed = sqlx::query(
+        // The reconciliation's lock order: match lineup lock, ledger row,
+        // profile.
+        lock_match_demo_lineups(&mut tx, match_id).await?;
+        let owed: Option<i32> = sqlx::query_scalar(
             r"
-            UPDATE player_match_stats_applied SET game_stats_applied_at = NOW()
+            SELECT 1 FROM player_match_stats_applied
             WHERE player_id = $1 AND match_id = $2 AND game_stats_applied_at IS NULL
               AND voided_at IS NULL
+            FOR UPDATE
             ",
+        )
+        .bind(player_id.as_uuid())
+        .bind(match_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if owed.is_none() {
+            return Ok(false);
+        }
+        let mut one = BTreeSet::new();
+        one.insert(player_id.as_uuid());
+        lock_profiles(&mut tx, game_id, &one).await?;
+        let existing: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT game_specific_stats FROM player_game_profiles \
+             WHERE player_id = $1 AND game_id = $2",
+        )
+        .bind(player_id.as_uuid())
+        .bind(game_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        let Some(stats) = calculate(&existing.unwrap_or_default()) else {
+            // Nothing to add yet: left unapplied, for a later
+            // reconciliation (e.g. after the demo is linked).
+            return Ok(false);
+        };
+        sqlx::query(
+            r"
+            UPDATE player_game_profiles SET game_specific_stats = $3, updated_at = NOW()
+            WHERE player_id = $1 AND game_id = $2
+            ",
+        )
+        .bind(player_id.as_uuid())
+        .bind(game_id.as_uuid())
+        .bind(&stats)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "UPDATE player_match_stats_applied SET game_stats_applied_at = NOW() \
+             WHERE player_id = $1 AND match_id = $2",
         )
         .bind(player_id.as_uuid())
         .bind(match_id.as_uuid())
         .execute(&mut *tx)
         .await
-        .map_err(internal)?
-        .rows_affected()
-            > 0;
-        if claimed {
-            sqlx::query(
-                r"
-                UPDATE player_game_profiles SET game_specific_stats = $3, updated_at = NOW()
-                WHERE player_id = $1 AND game_id = $2
-                ",
-            )
-            .bind(player_id.as_uuid())
-            .bind(game_id.as_uuid())
-            .bind(stats)
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?;
-        }
+        .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
-        Ok(claimed)
+        Ok(true)
     }
 
     async fn preview_lineup_rebuild(

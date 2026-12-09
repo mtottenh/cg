@@ -4,8 +4,6 @@
 //! (filling lost map results), the demo validator (checking claimed scores)
 //! and the lineup materializer (whose players a map's lineup holds).
 
-use crate::entities::demo::Demo;
-
 /// The round rules a map was played under, to tell a finished map from one
 /// that stopped part-way (an admin ending the match mid-map, a restarted
 /// map whose first attempt left a partial demo).
@@ -133,6 +131,11 @@ pub enum MapDemoChoice<T> {
 /// end (a tie-break only). The series reconciler fills lost maps by this
 /// rule and the demo validator checks claimed scores by it.
 ///
+/// Known gap (a demo-stats follow-up, not handled here): a demo recorded
+/// after a backup restore carries only its own rounds' score (e.g. 3-2), so
+/// it is never "completed" here even when it ends the map, and demo-stats'
+/// `score_matches_engine` quality check probably rejects it anyway.
+///
 /// `score` is a demo's final score in any fixed orientation; `winner` names
 /// the side that won it, `None` when it cannot be told.
 pub fn choose_map_demo<T: Clone, W: PartialEq>(
@@ -164,25 +167,4 @@ pub fn choose_map_demo<T: Clone, W: PartialEq>(
         .map_or(MapDemoChoice::NoneCompleted, |c| {
             MapDemoChoice::Chosen(c.clone())
         })
-}
-
-/// The round a demo's recording starts at (1 = the map's first round).
-///
-/// From the parsed per-round scores: the score after a demo's earliest round,
-/// summed over both teams. A demo recorded after a backup restore starts
-/// part-way (the restored score carries on; assumed from how CS2 restores a
-/// backup, not seen in a parsed demo yet); a map restarted from scratch
-/// starts at 1 again. `None` when the demo carries no rounds.
-#[must_use]
-pub fn demo_first_round(demo: &Demo) -> Option<i32> {
-    let rounds = demo.stats_json.as_ref()?.get("rounds")?.as_array()?;
-    rounds
-        .iter()
-        .filter_map(|r| {
-            let score = r.get("round_score")?.as_object()?;
-            let sum: i64 = score.values().filter_map(serde_json::Value::as_i64).sum();
-            i32::try_from(sum).ok()
-        })
-        .filter(|n| *n > 0)
-        .min()
 }

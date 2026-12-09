@@ -8,7 +8,7 @@
 //! credited player's cumulative `game_specific_stats` once.
 
 use async_trait::async_trait;
-use portal_core::{DomainError, GameId, PlayerId, TournamentMatchId, TournamentRegistrationId};
+use portal_core::{DomainError, GameId, TournamentMatchId, TournamentRegistrationId};
 use portal_db::GameRepository;
 use portal_domain::entities::demo::{Demo, DemoPlayer, ParsedDemoMetadata};
 use portal_domain::entities::player_match_record::MatchRecordsReconciliation;
@@ -22,7 +22,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use crate::state::{AppMatchRecordService, AppPlayerGameProfileService};
+use crate::state::AppMatchRecordService;
 
 /// Adapter that wraps the record service + tournament repos + demo repos +
 /// PluginManager to implement MatchStatsUpdater.
@@ -31,7 +31,6 @@ pub struct StatsUpdaterAdapter<TMR, TR, DMLR> {
     tournament_repo: Arc<TR>,
     demo_link_repo: Arc<DMLR>,
     game_repo: GameRepository,
-    profile_service: AppPlayerGameProfileService,
     record_service: AppMatchRecordService,
     plugin_manager: Arc<PluginManager>,
 }
@@ -43,7 +42,6 @@ impl<TMR, TR, DMLR> StatsUpdaterAdapter<TMR, TR, DMLR> {
         tournament_repo: Arc<TR>,
         demo_link_repo: Arc<DMLR>,
         game_repo: GameRepository,
-        profile_service: AppPlayerGameProfileService,
         record_service: AppMatchRecordService,
         plugin_manager: Arc<PluginManager>,
     ) -> Self {
@@ -52,7 +50,6 @@ impl<TMR, TR, DMLR> StatsUpdaterAdapter<TMR, TR, DMLR> {
             tournament_repo,
             demo_link_repo,
             game_repo,
-            profile_service,
             record_service,
             plugin_manager,
         }
@@ -155,23 +152,38 @@ where
             .ok()
             .flatten()
             .and_then(|game| self.plugin_manager.get(&game.plugin_id));
-        let match_data = if let Some(ref plugin) = plugin {
-            self.try_build_match_data(match_id, game_id, plugin.as_ref())
-                .await
-        } else {
-            None
+        let match_data = match plugin.as_ref() {
+            Some(plugin) => {
+                self.try_build_match_data(match_id, game_id, plugin.as_ref())
+                    .await
+            }
+            None => None,
         };
-        if match_data.is_none() {
-            debug!(match_id = %match_id, "No demo data available — game stats left as they are");
-        }
+        let (Some(plugin), Some(match_data)) = (plugin, match_data) else {
+            // Left unapplied (game_stats_applied_at NULL): the reconciliation
+            // after the demo's lineup is written applies them.
+            debug!(match_id = %match_id, pending = pending.len(),
+                "No demo data for the match yet — game stats left owed");
+            return Ok(0);
+        };
         let mut applied = 0;
         for player_id in pending {
-            let new_stats = self
-                .calculate_new_stats(player_id, game_id, &plugin, &match_data)
-                .await;
+            let (plugin, data) = (&plugin, &match_data);
+            let calculate = move |existing: &Value| -> Option<Value> {
+                match plugin.calculate_player_stats(data, player_id.as_uuid(), existing) {
+                    Ok(stats) => Some(stats),
+                    Err(e) => {
+                        // Not in the demo the data came from (e.g. a sub on
+                        // another map): nothing to add from it.
+                        debug!(player_id = %player_id, error = %e,
+                            "Player not in the match data — game stats left owed");
+                        None
+                    }
+                }
+            };
             if self
                 .record_service
-                .apply_game_stats_once(player_id, game_id, match_id, &new_stats)
+                .apply_game_stats_once(player_id, game_id, match_id, &calculate)
                 .await?
             {
                 applied += 1;
@@ -287,45 +299,5 @@ where
         }
 
         None
-    }
-
-    /// Calculate updated game_specific_stats for a player.
-    ///
-    /// If demo-derived `MatchData` + plugin are available, delegates to the plugin's
-    /// `calculate_player_stats`. Otherwise returns existing stats unchanged (only the
-    /// SQL counters get bumped).
-    async fn calculate_new_stats(
-        &self,
-        player_id: PlayerId,
-        game_id: GameId,
-        plugin: &Option<Arc<dyn portal_plugins::traits::GamePlugin>>,
-        match_data: &Option<MatchData>,
-    ) -> Value {
-        let existing = self
-            .profile_service
-            .get_profile(player_id, game_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|p| p.game_specific_stats)
-            .unwrap_or_default();
-
-        // Try plugin-based calculation if we have both plugin and demo-derived MatchData
-        if let (Some(plugin), Some(data)) = (plugin, match_data) {
-            match plugin.calculate_player_stats(data, player_id.as_uuid(), &existing) {
-                Ok(new_stats) => return new_stats,
-                Err(e) => {
-                    // Player might not be in the demo (e.g. sub who didn't play).
-                    // Fall through to return existing stats unchanged.
-                    debug!(
-                        player_id = %player_id,
-                        error = %e,
-                        "Plugin stats calculation failed — preserving existing stats"
-                    );
-                }
-            }
-        }
-
-        existing
     }
 }

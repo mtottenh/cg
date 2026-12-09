@@ -1490,64 +1490,44 @@ async fn test_streaks_follow_completion_order() {
     assert!(close(first_last.0, day) && close(first_last.1, day + Duration::days(1)));
 }
 
-/// Per-round scores for a demo's stats JSON: one round per score from
-/// `first` to `last` (the sum of both teams' score after each round).
-fn rounds_json(first: i32, last: i32) -> Value {
-    let rounds: Vec<Value> = (first..=last)
+/// Per-round scores as the parser writes them: numbered within the demo,
+/// so every demo's rounds start at the first again (a backup restore's
+/// demo too).
+fn rounds_json(rounds: i32) -> Value {
+    let rounds: Vec<Value> = (1..=rounds)
         .map(|n| json!({"round_number": n, "round_score": {"team_1": n, "team_2": 0}}))
         .collect();
     json!({ "rounds": rounds })
 }
 
-async fn set_rounds(app: &TestApp, demo: Uuid, first: i32, last: i32) {
-    sqlx::query("UPDATE demos SET stats_json = $2 WHERE id = $1")
-        .bind(demo)
-        .bind(rounds_json(first, last))
-        .execute(app.pool())
-        .await
-        .unwrap();
-}
-
-/// A first attempt whose rounds carry on in the completed demo (a backup
-/// restore: the completed demo starts at round 8) counts: its players are in
-/// the map's lineup.
+/// A map's lineup is the union of every demo's players with live rounds,
+/// a first attempt's included, even though each demo numbers its rounds
+/// from the start.
 #[tokio::test]
-async fn test_a_pre_restore_attempt_counts() {
+async fn test_every_attempt_of_a_map_is_in_its_lineup() {
     let app = TestApp::new().await;
     let state = state_for(&app).await;
     let (mid, p1, p2, partial, full, a, b) =
-        two_demos_of_map_one(&app, &state, "dts-restore").await;
-    set_rounds(&app, partial, 1, 10).await;
-    set_rounds(&app, full, 8, 18).await;
+        two_demos_of_map_one(&app, &state, "dts-attempts").await;
+    for (demo, rounds) in [(partial, 10), (full, 18)] {
+        sqlx::query("UPDATE demos SET stats_json = $2 WHERE id = $1")
+            .bind(demo)
+            .bind(rounds_json(rounds))
+            .execute(app.pool())
+            .await
+            .unwrap();
+    }
     state
         .demo_service
         .rebuild_match_lineups(mid.parse().unwrap())
         .await
         .unwrap();
     let rows = demo_rows(&app, &mid).await;
-    assert!(rows.iter().any(|r| r.1 == a[1] && r.0 == p1), "{rows:?}");
-    assert!(rows.iter().any(|r| r.1 == b[1] && r.0 == p2), "{rows:?}");
     assert_eq!(rows.len(), 6, "{rows:?}");
-}
-
-/// A first attempt the completed demo replays from round 1 (a restart) does
-/// not count: a player only in it is not in the map's lineup.
-#[tokio::test]
-async fn test_a_restarted_attempt_does_not_count() {
-    let app = TestApp::new().await;
-    let state = state_for(&app).await;
-    let (mid, _p1, _p2, partial, full, a, b) =
-        two_demos_of_map_one(&app, &state, "dts-restart").await;
-    set_rounds(&app, partial, 1, 10).await;
-    set_rounds(&app, full, 1, 18).await;
-    state
-        .demo_service
-        .rebuild_match_lineups(mid.parse().unwrap())
-        .await
-        .unwrap();
-    let rows = demo_rows(&app, &mid).await;
-    assert_eq!(rows.len(), 4, "{rows:?}");
-    assert!(!rows.iter().any(|r| r.1 == a[1] || r.1 == b[1]), "{rows:?}");
+    for i in 0..3 {
+        assert!(rows.iter().any(|r| r.1 == a[i] && r.0 == p1), "{rows:?}");
+        assert!(rows.iter().any(|r| r.1 == b[i] && r.0 == p2), "{rows:?}");
+    }
 }
 
 /// With no completed demo of a map, the validator checks all of them: two
@@ -1656,13 +1636,118 @@ fn stats_updater(state: &AppState, app: &TestApp) -> portal_api::state::AppStats
         Arc::new(portal_db::PgTournamentMatchRepository::new(pool.clone())),
         Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
         Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
-        portal_db::GameRepository::new(pool.clone()),
-        portal_domain::services::PlayerGameProfileService::new(Arc::new(
-            portal_db::PgPlayerGameProfileRepository::new(pool),
-        )),
+        portal_db::GameRepository::new(pool),
         state.match_record_service.clone(),
-        Arc::new(portal_plugins::PluginManager::new()),
+        Arc::clone(&state.plugin_manager),
     )
+}
+
+/// The player's CS2 `game_specific_stats` matches count.
+async fn stats_matches(app: &TestApp, player: Uuid) -> Option<i64> {
+    let game_id = get_game_id(app.pool(), "cs2").await;
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT (game_specific_stats->>'matches_played')::bigint FROM player_game_profiles \
+         WHERE player_id = $1 AND game_id = $2",
+    )
+    .bind(player)
+    .bind(game_id)
+    .fetch_optional(app.pool())
+    .await
+    .unwrap()
+    .flatten()
+}
+
+/// Completed with no demo yet: the credited players' game stats are left
+/// owed (not marked applied with nothing applied), and the demo linked later
+/// applies them, once.
+#[tokio::test]
+async fn test_game_stats_wait_for_the_demo() {
+    use portal_domain::services::tournament::MatchStatsUpdater;
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let updater = stats_updater(&state, &app);
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-late-stats", at).await;
+    let match_id: portal_core::TournamentMatchId = mid.parse().unwrap();
+    // A declared lineup credits one player a side.
+    for (reg, player) in [(p1, r1[0].0), (p2, r2[0].0)] {
+        sqlx::query(
+            "INSERT INTO match_lineups (match_id, registration_id, status, locked_at) \
+             VALUES ($1::uuid, $2, 'locked', NOW()) ON CONFLICT DO NOTHING",
+        )
+        .bind(&mid)
+        .bind(reg)
+        .execute(app.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO match_lineup_players (lineup_id, player_id, source, is_substitute, was_rostered) \
+             SELECT id, $3, 'declared', false, true FROM match_lineups \
+             WHERE match_id = $1::uuid AND registration_id = $2",
+        )
+        .bind(&mid)
+        .bind(reg)
+        .bind(player)
+        .execute(app.pool())
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE tournament_matches SET status = 'completed', completed_at = $2, \
+           winner_registration_id = $3, loser_registration_id = $4 WHERE id = $1::uuid",
+    )
+    .bind(&mid)
+    .bind(at + Duration::hours(2))
+    .bind(p1)
+    .bind(p2)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    updater
+        .update_player_stats(match_id, p1.into(), p2.into(), false)
+        .await
+        .unwrap();
+    assert_eq!(record_of(&app, r1[0].0).await, (1, 1, 0, 1, 1));
+    assert_eq!(
+        state
+            .match_record_service
+            .pending_game_stats(match_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(stats_matches(&app, r1[0].0).await, None);
+
+    // The demo is parsed and linked: its lineup write reconciles the match,
+    // which applies the owed stats.
+    let map1 = demo(
+        &app,
+        "dts_late_stats_1.dem",
+        at,
+        ("team_1", 13),
+        ("team_2", 4),
+        &team_players(&r1, &r2, &[0]),
+    )
+    .await;
+    link(&state, map1, &mid, Some(1)).await;
+    assert!(
+        state
+            .match_record_service
+            .pending_game_stats(match_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(stats_matches(&app, r1[0].0).await, Some(1));
+    assert_eq!(stats_matches(&app, r2[0].0).await, Some(1));
+
+    // Reconciling again applies nothing more.
+    MatchStatsUpdater::reconcile_match_records(&updater, match_id)
+        .await
+        .unwrap();
+    assert_eq!(stats_matches(&app, r1[0].0).await, Some(1));
+    assert_eq!(record_of(&app, r1[0].0).await, (1, 1, 0, 1, 1));
 }
 
 /// Complete, reset, replay, complete: the ledger rows are voided by the
@@ -1777,7 +1862,7 @@ async fn test_a_replayed_match_applies_game_stats_once() {
                 r1[0].0.into(),
                 get_game_id(app.pool(), "cs2").await.into(),
                 match_id,
-                &json!({})
+                &|_| Some(json!({}))
             )
             .await
             .unwrap()

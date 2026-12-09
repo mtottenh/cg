@@ -735,7 +735,6 @@ impl AppState {
             Arc::clone(&tournament_repo),
             Arc::new(PgDemoMatchLinkRepository::new(db_pool.clone())),
             game_repo.clone(),
-            player_game_profile_service.clone(),
             match_record_service.clone(),
             Arc::clone(&plugin_manager),
         ));

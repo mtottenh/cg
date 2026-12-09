@@ -14,6 +14,7 @@ use crate::entities::player_match_record::{
     LineupRebuildPreview, MatchRecordsReconciliation, PlayerRecordChange,
 };
 use crate::repositories::match_lineup::ReplaceDemoGameLineup;
+use crate::repositories::player_match_record::GameStatsCalculator;
 use crate::repositories::player_match_record::PlayerMatchRecordRepository;
 
 /// Reconciles a match's records after anything that can change who played
@@ -99,16 +100,18 @@ impl<R: PlayerMatchRecordRepository> MatchRecordService<R> {
             .await
     }
 
-    /// Apply a match's cumulative game stats to a credited player once.
+    /// Apply a match's cumulative game stats to a credited player once (see
+    /// the repository: `calculate` maps the locked current stats to the new
+    /// ones, `None` when there is nothing to apply yet).
     pub async fn apply_game_stats_once(
         &self,
         player_id: PlayerId,
         game_id: GameId,
         match_id: TournamentMatchId,
-        stats: &serde_json::Value,
+        calculate: &GameStatsCalculator<'_>,
     ) -> Result<bool, DomainError> {
         self.repo
-            .apply_game_stats_once(player_id, game_id, match_id, stats)
+            .apply_game_stats_once(player_id, game_id, match_id, calculate)
             .await
     }
 

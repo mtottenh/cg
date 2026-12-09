@@ -10,6 +10,11 @@ use crate::entities::player_match_record::{
 use crate::repositories::match_lineup::ReplaceDemoGameLineup;
 
 /// Ledger and derived-record persistence.
+/// Maps a profile's current `game_specific_stats` to the stats after a
+/// match (`None`: nothing to apply yet).
+pub type GameStatsCalculator<'a> =
+    dyn for<'v> Fn(&'v serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'a;
+
 #[async_trait]
 pub trait PlayerMatchRecordRepository: Send + Sync {
     /// Reconcile the ledger rows of each match with its current lineups and
@@ -43,8 +48,14 @@ pub trait PlayerMatchRecordRepository: Send + Sync {
     ) -> Result<PlayerRecordChange, DomainError>;
 
     /// Apply a match's cumulative `game_specific_stats` to a player once:
-    /// only while the player's ledger row for the match has not had them
-    /// applied yet. Returns whether they were applied. The JSON is a running
+    /// only while the player's live ledger row for the match has not had them
+    /// applied yet. `calculate` gets the profile's current stats, read
+    /// locked in the same transaction that writes the result (so two
+    /// matches' catch-ups for one player cannot lose one another's), and
+    /// returns the new stats, or `None` when it has nothing to add (no demo
+    /// data yet): the row then stays unapplied for a later reconciliation.
+    /// Locks in the usual order: the match's lineup lock, its ledger row,
+    /// the profile. Returns whether stats were applied. The JSON is a running
     /// total the game plugin computes from the previous value, so unlike the
     /// counters it is not re-derived.
     async fn apply_game_stats_once(
@@ -52,7 +63,7 @@ pub trait PlayerMatchRecordRepository: Send + Sync {
         player_id: PlayerId,
         game_id: GameId,
         match_id: TournamentMatchId,
-        stats: &serde_json::Value,
+        calculate: &GameStatsCalculator<'_>,
     ) -> Result<bool, DomainError>;
 
     /// Preview a rebuild of the match's demo lineups: write `plans` (each

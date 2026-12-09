@@ -1166,9 +1166,6 @@ fn stats_updater(pool: &sqlx::PgPool) -> portal_api::state::AppStatsUpdaterAdapt
         Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
         Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
         portal_db::GameRepository::new(pool.clone()),
-        portal_domain::services::PlayerGameProfileService::new(Arc::new(
-            portal_db::PgPlayerGameProfileRepository::new(pool.clone()),
-        )),
         portal_domain::services::MatchRecordService::new(Arc::new(
             portal_db::PgPlayerMatchRecordRepository::new(pool.clone()),
         )),

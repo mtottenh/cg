@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use crate::entities::demo::{Demo, DemoPlayer};
 use crate::entities::demo_sides::{DemoSideResolution, Placement, RegistrationSide};
-use crate::entities::map_result::{MapDemoChoice, MapWinRules, choose_map_demo, demo_first_round};
+use crate::entities::map_result::{MapDemoChoice, MapWinRules, choose_map_demo};
 use crate::entities::match_lineup::{
     DeclareLineupCommand, LineupPlayerInput, MatchLineup, MatchLineupWithPlayers,
 };
@@ -404,17 +404,20 @@ struct ResolvedDemo<'a> {
     rules: Option<MapWinRules>,
 }
 
-/// Which of a map's demos make its lineup, in the order their placements
-/// win (a player two demos put on different sides takes the first's side).
+/// A map's demos in the order their placements win: a player two demos
+/// put on different sides takes the first's side.
 ///
-/// The demo standing for the map ([`choose_map_demo`]: completed, agreeing,
-/// longest — the series reconciler's rule) comes first. Another demo's
-/// players count only for rounds the standing demo did not record: a demo
-/// from before a backup restore (it starts earlier than the restored demo)
-/// counts; an attempt the standing demo replays from the same round or
-/// earlier (a restart from round 1) does not. A demo whose rounds are not
-/// known counts. With no standing demo (none completed, or the completed
-/// ones disagree), every demo counts, longest first.
+/// A map's lineup is the union of the players with live rounds in ANY of
+/// its demos: a player who played live rounds in any attempt took part. The
+/// demo standing for the map ([`choose_map_demo`]: completed, agreeing,
+/// longest — the series reconciler's rule) comes first, so its sides win a
+/// conflict; the rest follow longest first. With no standing demo (none
+/// completed, or the completed ones disagree), longest first.
+///
+/// A fully restarted attempt is credited too (its players took part in an
+/// attempt nobody finished): restarts are rare and over-crediting them is
+/// the accepted trade-off. Demos cannot tell a restart from a restore: the
+/// parser numbers each demo's rounds from zero.
 fn lineup_demos<'a>(resolved: &'a [ResolvedDemo<'a>]) -> Vec<&'a ResolvedDemo<'a>> {
     let mut by_length: Vec<&ResolvedDemo> = resolved.iter().collect();
     by_length.sort_by_key(|d| std::cmp::Reverse(demo_rounds(&d.demo.demo)));
@@ -441,20 +444,8 @@ fn lineup_demos<'a>(resolved: &'a [ResolvedDemo<'a>]) -> Vec<&'a ResolvedDemo<'a
     let Some(chosen) = chosen.map(|i| &resolved[i]) else {
         return by_length;
     };
-    let chosen_first = demo_first_round(&chosen.demo.demo);
     let mut out = vec![chosen];
-    for d in by_length {
-        if std::ptr::eq(d, chosen) {
-            continue;
-        }
-        let replayed = match (demo_first_round(&d.demo.demo), chosen_first) {
-            (Some(own), Some(standing)) => own >= standing,
-            _ => false,
-        };
-        if !replayed {
-            out.push(d);
-        }
-    }
+    out.extend(by_length.into_iter().filter(|d| !std::ptr::eq(*d, chosen)));
     out
 }
 
@@ -502,11 +493,6 @@ where
             }
         }
         let used = lineup_demos(&resolved);
-        if used.len() < resolved.len() {
-            info!(match_id = %match_id, game_number = ?game_number,
-                demos = resolved.len(), used = used.len(),
-                "Map's lineup leaves out attempts the standing demo replayed");
-        }
 
         let mut chosen: Vec<(RegistrationSide, LineupPlayerInput)> = Vec::new();
         for d in used {

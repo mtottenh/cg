@@ -30,13 +30,17 @@ pub async fn settle(
 }
 
 /// Re-derive standings / stage advancement for a corrected result without
-/// moving participants (see `MatchCompletionSaga::rederive_bracket`).
+/// moving participants (see `MatchCompletionSaga::rederive_bracket`), and
+/// reconcile the match's player records.
 pub async fn rederive(
     saga: &AppMatchCompletionSaga,
     match_id: TournamentMatchId,
     bracket_id: TournamentBracketId,
 ) -> Option<SettleOutcome> {
     let result = saga.rederive_bracket(bracket_id).await;
+    // A corrected score can change the winner, and with it every credited
+    // player's outcome.
+    saga.reconcile_match_records(match_id).await;
     log_outcome(match_id, result)
 }
 
@@ -53,6 +57,9 @@ pub async fn settle_after_manual_progression(
     source_match_id: TournamentMatchId,
     newly_ready: &[TournamentMatchId],
 ) {
+    // A manual progression names the winner: the match's player records
+    // follow it.
+    saga.reconcile_match_records(source_match_id).await;
     if let Err(e) = saga.settle_fed_matches(source_match_id).await {
         warn!(
             match_id = %source_match_id,

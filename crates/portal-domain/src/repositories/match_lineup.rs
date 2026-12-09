@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 use portal_core::types::LineupSource;
-use portal_core::{DomainError, MatchLineupId, TournamentMatchId, TournamentRegistrationId};
+use portal_core::{
+    DemoId, DomainError, MatchLineupId, TournamentMatchId, TournamentRegistrationId,
+};
 
 use crate::entities::match_lineup::{
     DeclareLineupCommand, LineupPlayerInput, MatchLineup, MatchLineupWithPlayers,
@@ -22,7 +24,9 @@ pub struct MaterializeDemoLineup {
 ///
 /// For a numbered map, every side's `demo` rows for `game_number` are
 /// replaced together, so a player who moves side on a rebuild leaves no row
-/// behind on the old one. For an unnumbered map (`None`: an auto-link whose
+/// behind on the old one. The rows must come from every demo linked to the
+/// map (`demo_ids`): the write is refused when the map's links differ, so one
+/// demo's rebuild can never drop another demo's players. For an unnumbered map (`None`: an auto-link whose
 /// map could not be told) rows are only ever added: several demos of one
 /// match can be unnumbered, and replacing would let each erase the others.
 /// Writers of one match are serialized.
@@ -30,6 +34,9 @@ pub struct MaterializeDemoLineup {
 pub struct ReplaceDemoGameLineup {
     pub match_id: TournamentMatchId,
     pub game_number: Option<i32>,
+    /// The demos the rows were built from: for a numbered map, every demo
+    /// linked to it when they were read (ignored for the unnumbered map).
+    pub demo_ids: Vec<DemoId>,
     /// Each side's players. A side with none gets no rows (and no lineup
     /// container is created for it).
     pub sides: Vec<(TournamentRegistrationId, Vec<LineupPlayerInput>)>,
@@ -74,8 +81,9 @@ pub trait MatchLineupRepository: Send + Sync {
     ) -> Result<MatchLineup, DomainError>;
 
     /// Replace one map's demo-derived rows for every side of the match, in
-    /// one transaction (see [`ReplaceDemoGameLineup`]).
-    async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError>;
+    /// one transaction (see [`ReplaceDemoGameLineup`]). `Ok(false)`: refused,
+    /// the map's demo links are no longer `cmd.demo_ids`.
+    async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<bool, DomainError>;
 
     /// Delete every `demo` row of one map of the match (`None`: the
     /// unnumbered rows), under the match's lineup lock. Used before the map's

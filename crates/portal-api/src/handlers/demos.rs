@@ -439,7 +439,8 @@ pub async fn associate_demo(
 ///
 /// Re-linking a demo already linked to the match sets or changes the link's
 /// map number (`game_number`) and moves the demo's lineup rows to that map;
-/// it answers 200. A map number another demo of the match holds is a 409.
+/// it answers 200. Several demos may share a map number (an aborted attempt
+/// and the replay); re-linking to the number the link already has is a 409.
 #[utoipa::path(
     post,
     path = "/v1/admin/demos/{id}/link",
@@ -454,7 +455,7 @@ pub async fn associate_demo(
         (status = 401, description = "Unauthorized", body = ApiError),
         (status = 403, description = "Admin access required", body = ApiError),
         (status = 404, description = "Demo not found", body = ApiError),
-        (status = 409, description = "Demo already linked to this match as that map, or another demo holds the map", body = ApiError),
+        (status = 409, description = "Demo already linked to this match as that map", body = ApiError),
     ),
     security(("bearer_auth" = [])),
     tag = "admin"

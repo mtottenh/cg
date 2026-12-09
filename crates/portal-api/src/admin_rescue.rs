@@ -203,6 +203,12 @@ pub async fn reset_match(
         .emit(portal_domain::services::NotificationEvent::MatchReset { match_id })
         .await;
 
+    // A reset match (from a dispute or a forfeit) has no result any more:
+    // whoever its old result credited is no longer credited with it.
+    state
+        .match_completion_saga
+        .reconcile_match_records(match_id)
+        .await;
     Ok(summary.match_)
 }
 

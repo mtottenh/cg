@@ -66,6 +66,11 @@ pub async fn revert_progression(
         .progression_service
         .revert_progression(match_id)
         .await?;
+    // The match lost its result: nobody is credited with it any more.
+    state
+        .match_completion_saga
+        .reconcile_match_records(match_id)
+        .await;
 
     Ok(Json(DataResponse::new((), request_id)))
 }

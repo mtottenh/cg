@@ -105,6 +105,17 @@ pub trait MatchStatsUpdater: Send + Sync + 'static {
         loser_registration_id: TournamentRegistrationId,
         is_forfeit: bool,
     ) -> Result<(), DomainError>;
+
+    /// Bring the match's player records (the profile win/loss ledger) in
+    /// line with its current result and lineups. Called after anything that
+    /// settles or changes a recorded result. Idempotent.
+    async fn reconcile_match_records(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<(), DomainError> {
+        let _ = match_id;
+        Ok(())
+    }
 }
 
 /// Trait for moving a multi-stage tournament on when a stage finishes.
@@ -601,8 +612,30 @@ where
     ///   standings and re-run the stage-advancement check. Participants an
     ///   elimination result already seated are *not* moved — that remains the
     ///   explicit revert/reapply controls' job.
+    ///
+    /// Either way the match's player records are reconciled afterwards
+    /// ([`Self::reconcile_match_records`]): a changed winner or a lost result
+    /// changes who is credited with what.
     #[instrument(skip(self))]
     pub async fn settle_result(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<SettleOutcome, DomainError> {
+        let outcome = self.settle_result_inner(match_id).await;
+        self.reconcile_match_records(match_id).await;
+        outcome
+    }
+
+    /// Reconcile the match's player records with its current result and
+    /// lineups. Best-effort: logged on failure, since the change that
+    /// prompted it has already been written.
+    pub async fn reconcile_match_records(&self, match_id: TournamentMatchId) {
+        if let Err(e) = self.stats_updater.reconcile_match_records(match_id).await {
+            warn!(match_id = %match_id, error = %e, "Reconciling the match's player records failed");
+        }
+    }
+
+    async fn settle_result_inner(
         &self,
         match_id: TournamentMatchId,
     ) -> Result<SettleOutcome, DomainError> {

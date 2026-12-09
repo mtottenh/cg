@@ -34,6 +34,49 @@ pub(crate) async fn lock_match_demo_lineups(
     Ok(())
 }
 
+/// The players credited for one registration of a match: those of the
+/// single most authoritative lineup source present (demo, admin, evidence,
+/// declared). The completion's stats step and the record reconciliation
+/// share this definition.
+pub(crate) async fn credited_lineup_players<'e, E>(
+    executor: E,
+    match_id: TournamentMatchId,
+    registration_id: TournamentRegistrationId,
+) -> Result<Vec<PlayerId>, DomainError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let ids = sqlx::query_scalar::<_, uuid::Uuid>(
+        r"
+            SELECT DISTINCT mlp.player_id
+            FROM match_lineup_players mlp
+            JOIN match_lineups ml ON ml.id = mlp.lineup_id
+            WHERE ml.match_id = $1
+              AND ml.registration_id = $2
+              AND mlp.source = (
+                SELECT mlp2.source
+                FROM match_lineup_players mlp2
+                JOIN match_lineups ml2 ON ml2.id = mlp2.lineup_id
+                WHERE ml2.match_id = $1 AND ml2.registration_id = $2
+                ORDER BY CASE mlp2.source
+                    WHEN 'demo' THEN 1
+                    WHEN 'admin' THEN 2
+                    WHEN 'evidence' THEN 3
+                    WHEN 'declared' THEN 4
+                    ELSE 5
+                END
+                LIMIT 1
+              )
+            ",
+    )
+    .bind(match_id.as_uuid())
+    .bind(registration_id.as_uuid())
+    .fetch_all(executor)
+    .await
+    .map_err(|e| DomainError::Internal(e.to_string()))?;
+    Ok(ids.into_iter().map(PlayerId::from).collect())
+}
+
 // =============================================================================
 // Type Conversions
 // =============================================================================
@@ -341,10 +384,34 @@ impl MatchLineupRepository for PgMatchLineupRepository {
         Ok(MatchLineup::from(lineup))
     }
 
-    async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<(), DomainError> {
+    async fn replace_demo_game(&self, cmd: ReplaceDemoGameLineup) -> Result<bool, DomainError> {
         let internal = |e: sqlx::Error| DomainError::Internal(e.to_string());
         let mut tx = self.pool.begin().await.map_err(internal)?;
         lock_match_demo_lineups(&mut tx, cmd.match_id).await?;
+
+        // A numbered map is written only from ALL of its demos: if its links
+        // changed since the caller read them, refuse (the caller re-reads).
+        if let Some(game_number) = cmd.game_number {
+            let mut linked: Vec<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT demo_id FROM demo_match_links WHERE match_id = $1 AND game_number = $2",
+            )
+            .bind(cmd.match_id.as_uuid())
+            .bind(game_number)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal)?;
+            let mut expected: Vec<uuid::Uuid> = cmd
+                .demo_ids
+                .iter()
+                .map(portal_core::DemoId::as_uuid)
+                .collect();
+            linked.sort_unstable();
+            expected.sort_unstable();
+            expected.dedup();
+            if linked != expected {
+                return Ok(false);
+            }
+        }
 
         // A numbered map is replaced for every side, not only the sides
         // being written: a player who moved side, or a side left with
@@ -418,7 +485,8 @@ impl MatchLineupRepository for PgMatchLineupRepository {
             }
         }
 
-        tx.commit().await.map_err(internal)
+        tx.commit().await.map_err(internal)?;
+        Ok(true)
     }
 
     async fn clear_demo_game(
@@ -489,35 +557,7 @@ impl MatchLineupRepository for PgMatchLineupRepository {
         // `ELSE 5` catches any source added to the column later: it sorts last,
         // so a new source is used only when nothing better exists, rather than
         // silently outranking `demo` or being dropped on the floor.
-        let ids = sqlx::query_scalar::<_, uuid::Uuid>(
-            r"
-            SELECT DISTINCT mlp.player_id
-            FROM match_lineup_players mlp
-            JOIN match_lineups ml ON ml.id = mlp.lineup_id
-            WHERE ml.match_id = $1
-              AND ml.registration_id = $2
-              AND mlp.source = (
-                SELECT mlp2.source
-                FROM match_lineup_players mlp2
-                JOIN match_lineups ml2 ON ml2.id = mlp2.lineup_id
-                WHERE ml2.match_id = $1 AND ml2.registration_id = $2
-                ORDER BY CASE mlp2.source
-                    WHEN 'demo' THEN 1
-                    WHEN 'admin' THEN 2
-                    WHEN 'evidence' THEN 3
-                    WHEN 'declared' THEN 4
-                    ELSE 5
-                END
-                LIMIT 1
-              )
-            ",
-        )
-        .bind(match_id.as_uuid())
-        .bind(registration_id.as_uuid())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| DomainError::Internal(e.to_string()))?;
-        Ok(ids.into_iter().map(PlayerId::from).collect())
+        credited_lineup_players(&self.pool, match_id, registration_id).await
     }
 
     async fn is_lineup_required_for_match(

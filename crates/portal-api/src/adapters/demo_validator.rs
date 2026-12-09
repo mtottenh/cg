@@ -3,17 +3,22 @@
 //! Wraps the DemoService to implement the MatchDemoValidator trait.
 
 use async_trait::async_trait;
+use portal_core::DemoMatchLinkId;
 use portal_core::types::{LineupSource, substitutes_are_minority};
 use portal_core::{DomainError, ResultClaimId, TournamentMatchId, TournamentRegistrationId};
 use portal_db::{
     PgDemoSideEvidenceRepository, PgLeagueTeamMemberRepository, PgMatchLineupRepository,
-    PgTournamentMatchRepository, PgTournamentRegistrationRepository, PgTournamentRepository,
+    PgServerReservationRepository, PgTournamentMatchRepository, PgTournamentRegistrationRepository,
+    PgTournamentRepository,
 };
 use portal_domain::entities::demo::{DemoPlayer, ParsedDemoMetadata};
 use portal_domain::entities::demo_sides::{DemoSideResolution, RegistrationSide};
 use portal_domain::entities::demo_validation::{
     DemoValidationResult, TeamSide, UnrecognizedPlayer,
 };
+use portal_domain::entities::result_claim::ResultClaim;
+use portal_domain::repositories::DemoMatchLinkWithData;
+use portal_domain::repositories::game_server::ServerReservationRepository;
 use portal_domain::repositories::league_team::LeagueTeamMemberRepository;
 use portal_domain::repositories::match_lineup::MatchLineupRepository;
 use portal_domain::repositories::tournament::{
@@ -21,8 +26,11 @@ use portal_domain::repositories::tournament::{
 };
 use portal_domain::services::demo_sides::{DemoSideResolver, demo_side_player};
 use portal_domain::services::tournament::{DemoValidationOutcome, MatchDemoValidator};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::{debug, warn};
+
+use crate::series_recovery::{MapDemoChoice, MapWinRules, choose_map_demo};
 
 use crate::state::AppDemoService;
 use crate::state::AppEligibilityService;
@@ -38,6 +46,9 @@ pub struct DemoValidatorAdapter {
     /// Maps each demo's teams to the match's sides (shared with the lineup
     /// materializer).
     side_resolver: DemoSideResolver<PgDemoSideEvidenceRepository>,
+    /// The match's reservation config carries the round rules that tell a
+    /// completed map's demo from a partial one.
+    reservation_repo: Arc<PgServerReservationRepository>,
 }
 
 impl DemoValidatorAdapter {
@@ -52,6 +63,7 @@ impl DemoValidatorAdapter {
         registration_repo: Arc<PgTournamentRegistrationRepository>,
         member_repo: Arc<PgLeagueTeamMemberRepository>,
         side_evidence_repo: Arc<PgDemoSideEvidenceRepository>,
+        reservation_repo: Arc<PgServerReservationRepository>,
         eligibility_service: AppEligibilityService,
     ) -> Self {
         Self {
@@ -66,6 +78,7 @@ impl DemoValidatorAdapter {
                 eligibility_service,
             ),
             side_resolver: DemoSideResolver::new(side_evidence_repo),
+            reservation_repo,
         }
     }
 }
@@ -327,6 +340,106 @@ impl LineupEnforcer {
     }
 }
 
+impl DemoValidatorAdapter {
+    /// The claimed demo links of a map that has several claimed demos and
+    /// are not the one standing for it ([`choose_map_demo`]): when the
+    /// completed demos agree, every other demo of the map; when they
+    /// disagree, the partial ones (the completed ones are all checked, so
+    /// the disagreement reaches the review). A map with no completed demo
+    /// keeps all of them.
+    async fn superseded_demo_links(
+        &self,
+        match_id: TournamentMatchId,
+        claim: &ResultClaim,
+        demo_links: &[DemoMatchLinkWithData],
+    ) -> HashSet<DemoMatchLinkId> {
+        // Group the claimed, parsed demos by the map they stand for.
+        let mut by_game: HashMap<i32, Vec<&DemoMatchLinkWithData>> = HashMap::new();
+        for data in demo_links {
+            if !claim.demo_link_ids.contains(&data.link.id) || data.demo.metadata.is_none() {
+                continue;
+            }
+            let game = data.link.game_number.or_else(|| {
+                claim
+                    .game_results
+                    .iter()
+                    .find(|gr| gr.demo_link_id == Some(data.link.id))
+                    .map(|gr| gr.game_number)
+            });
+            if let Some(game) = game {
+                by_game.entry(game).or_default().push(data);
+            }
+        }
+        let mut superseded = HashSet::new();
+        if by_game.values().all(|demos| demos.len() < 2) {
+            return superseded;
+        }
+        let rules = match self.reservation_repo.find_latest_by_match(match_id).await {
+            Ok(reservation) => MapWinRules::from_cvars(
+                reservation
+                    .as_ref()
+                    .and_then(|r| r.match_config.as_ref())
+                    .and_then(|config| config.get("cvars")),
+            ),
+            Err(e) => {
+                warn!(match_id = %match_id, error = %e,
+                    "Demo validation: reservation unavailable; using the default round rules");
+                Some(MapWinRules::default())
+            }
+        };
+        let Some(rules) = rules else {
+            // Round rules not understood: a finished map cannot be told from
+            // a partial one, so every demo is checked.
+            return superseded;
+        };
+        for (game, demos) in by_game {
+            if demos.len() < 2 {
+                continue;
+            }
+            // Each demo's score and winning side (when its teams map to the
+            // participants).
+            let mut scored: Vec<(DemoMatchLinkId, (i32, i32), Option<RegistrationSide>)> =
+                Vec::new();
+            for data in &demos {
+                let Some(meta) = data.demo.metadata.as_ref() else {
+                    continue;
+                };
+                let sides = self
+                    .side_resolver
+                    .resolve(match_id, &data.demo, &data.players, Some(game))
+                    .await
+                    .ok()
+                    .flatten();
+                let winner =
+                    oriented_demo_score(meta, sides.as_ref()).and_then(|(p1, p2)| {
+                        match p1.cmp(&p2) {
+                            std::cmp::Ordering::Greater => Some(RegistrationSide::One),
+                            std::cmp::Ordering::Less => Some(RegistrationSide::Two),
+                            std::cmp::Ordering::Equal => None,
+                        }
+                    });
+                scored.push((data.link.id, (meta.team1_score, meta.team2_score), winner));
+            }
+            let keep: Vec<DemoMatchLinkId> =
+                match choose_map_demo(&scored, &rules, |d| d.1, |d| d.2) {
+                    MapDemoChoice::Chosen(chosen) => vec![chosen.0],
+                    MapDemoChoice::Conflicting(completed) => {
+                        completed.iter().map(|d| d.0).collect()
+                    }
+                    MapDemoChoice::NoneCompleted => continue,
+                };
+            for (id, ..) in &scored {
+                if !keep.contains(id) {
+                    superseded.insert(*id);
+                }
+            }
+            debug!(match_id = %match_id, game, demos = demos.len(), kept = keep.len(),
+                "Demo validation: map has several demos; checking the one standing for it");
+        }
+        superseded
+    }
+}
+
 #[async_trait]
 impl MatchDemoValidator for DemoValidatorAdapter {
     async fn validate_match_demos(
@@ -373,11 +486,19 @@ impl MatchDemoValidator for DemoValidatorAdapter {
 
         let mut outcomes = Vec::new();
 
+        // A map can have several demos (an aborted attempt and the replay,
+        // a partial demo from before a restore and the full one). Only the
+        // one standing for the map is checked against the claim, by the
+        // series reconciler's rule; the others say nothing about the result.
+        let superseded = self
+            .superseded_demo_links(match_id, &claim, &demo_links)
+            .await;
+
         for link_data in &demo_links {
             let link = &link_data.link;
 
             // Only validate links that are in the claim's demo_link_ids
-            if !claim.demo_link_ids.contains(&link.id) {
+            if !claim.demo_link_ids.contains(&link.id) || superseded.contains(&link.id) {
                 continue;
             }
 

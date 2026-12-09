@@ -18,9 +18,7 @@ use portal_core::ids::{
     PlayerId, TournamentMatchGameId, TournamentMatchId, TournamentRegistrationId,
 };
 use portal_core::types::DemoStatus;
-use portal_domain::entities::{
-    DemoPlayer, ParsedDemoMetadata, TournamentMatch, TournamentMatchGame,
-};
+use portal_domain::entities::{DemoPlayer, TournamentMatch, TournamentMatchGame};
 use portal_domain::repositories::{DemoMatchLinkWithData, TournamentMatchGameRepository};
 use std::collections::{HashMap, HashSet};
 
@@ -220,9 +218,59 @@ impl MapWinRules {
     }
 }
 
-/// Rounds a parsed demo recorded: the sum of its final score.
-fn rounds_played(meta: &ParsedDemoMetadata) -> i32 {
-    meta.team1_score.saturating_add(meta.team2_score)
+/// What a map's demos come down to (see [`choose_map_demo`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MapDemoChoice<T> {
+    /// None of the demos is a completed map.
+    NoneCompleted,
+    /// The completed demos agree on the winner: the longest of them.
+    Chosen(T),
+    /// The completed demos disagree on the winner, or for one of them the
+    /// winner cannot be told: no demo stands for the map.
+    Conflicting(Vec<T>),
+}
+
+/// Which of a map's several demos stands for it. A map can have more than
+/// one (a partial demo from before a backup restore plus the full replay,
+/// an aborted attempt plus the one that went to overtime).
+///
+/// Only a completed map counts ([`MapWinRules::is_completed`] on the final
+/// score — a partial demo says nothing, however long it is); all completed
+/// demos must agree on the winner; the longest of them is the map's real
+/// end (a tie-break only). The series reconciler fills lost maps by this
+/// rule and the demo validator checks claimed scores by it.
+///
+/// `score` is a demo's final score in any fixed orientation; `winner` names
+/// the side that won it, `None` when it cannot be told.
+pub(crate) fn choose_map_demo<T: Clone, W: PartialEq>(
+    candidates: &[T],
+    rules: &MapWinRules,
+    score: impl Fn(&T) -> (i32, i32),
+    winner: impl Fn(&T) -> Option<W>,
+) -> MapDemoChoice<T> {
+    let completed: Vec<&T> = candidates
+        .iter()
+        .filter(|c| {
+            let (a, b) = score(c);
+            rules.is_completed(a.max(b), a.min(b))
+        })
+        .collect();
+    let Some(first) = completed.first() else {
+        return MapDemoChoice::NoneCompleted;
+    };
+    let first_winner = winner(first);
+    if first_winner.is_none() || completed.iter().any(|c| winner(c) != first_winner) {
+        return MapDemoChoice::Conflicting(completed.into_iter().cloned().collect());
+    }
+    completed
+        .into_iter()
+        .max_by_key(|c| {
+            let (a, b) = score(c);
+            a.saturating_add(b)
+        })
+        .map_or(MapDemoChoice::NoneCompleted, |c| {
+            MapDemoChoice::Chosen(c.clone())
+        })
 }
 
 /// A demo's map result in registration terms.
@@ -231,7 +279,6 @@ struct DemoResult {
     s1: i32,
     s2: i32,
     winner: TournamentRegistrationId,
-    rounds: i32,
     duration: Option<i32>,
 }
 
@@ -244,8 +291,8 @@ struct DemoResult {
 /// under `rules` ([`MapWinRules::is_completed`]: no draws, no maps stopped
 /// part-way); and its team labels map to the registrations unambiguously
 /// ([`demo_team1_is_participant1`]). Of several such demos for one game,
-/// all must agree on the winner (else the game is left alone); the longest
-/// is then used. Never touches a decided or terminal match. Best effort:
+/// [`choose_map_demo`] decides: all must agree on the winner (else the game
+/// is left alone); the longest is then used. Never touches a decided or terminal match. Best effort:
 /// failures are logged and the game stays open.
 pub async fn fill_lost_maps_from_demos(
     state: &AppState,
@@ -360,19 +407,16 @@ pub async fn fill_lost_maps_from_demos(
             .iter()
             .filter_map(|data| demo_result(match_.id, game, map_id, data, &rules, &sides))
             .collect();
-        let Some(first) = results.first() else {
-            continue;
-        };
-        if results.iter().any(|r| r.winner != first.winner) {
-            tracing::warn!(match_id = %match_.id, game_number = game.game_number,
-                demos = results.len(),
-                "demo fallback: completed demos of the game disagree on the winner; \
-                 left for an admin");
-            continue;
-        }
-        // All agree: the longest is the map's real end (tie-break only).
-        let Some(chosen) = results.iter().max_by_key(|r| r.rounds).copied() else {
-            continue;
+        let chosen = match choose_map_demo(&results, &rules, |r| (r.s1, r.s2), |r| Some(r.winner)) {
+            MapDemoChoice::Chosen(chosen) => chosen,
+            MapDemoChoice::NoneCompleted => continue,
+            MapDemoChoice::Conflicting(demos) => {
+                tracing::warn!(match_id = %match_.id, game_number = game.game_number,
+                    demos = demos.len(),
+                    "demo fallback: completed demos of the game disagree on the winner; \
+                     left for an admin");
+                continue;
+            }
         };
         match state
             .tournament_match_game_repo
@@ -468,14 +512,13 @@ fn demo_result(
         s1,
         s2,
         winner: if s1 > s2 { sides.reg1 } else { sides.reg2 },
-        rounds: rounds_played(meta),
         duration: meta.duration_seconds.and_then(|d| i32::try_from(d).ok()),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MapWinRules, Roster, demo_team1_is_participant1};
+    use super::{MapDemoChoice, MapWinRules, Roster, choose_map_demo, demo_team1_is_participant1};
     use chrono::Utc;
     use portal_core::ids::{DemoId, DemoPlayerId, PlayerId};
     use portal_domain::entities::{DemoPlayer, DemoPlayerStats};
@@ -653,6 +696,33 @@ mod tests {
         assert_eq!(
             MapWinRules::from_cvars(Some(&json!({"mp_match_can_clinch": "0"}))),
             None
+        );
+    }
+
+    #[test]
+    fn a_maps_demo_is_the_longest_completed_one_when_they_agree() {
+        let rules = MapWinRules::default();
+        // (score, winner): an aborted 11-10, the overtime 16-14, a 13-2.
+        let pick =
+            |demos: &[((i32, i32), Option<u8>)]| choose_map_demo(demos, &rules, |d| d.0, |d| d.1);
+        assert_eq!(
+            pick(&[((11, 10), Some(1)), ((16, 14), Some(1))]),
+            MapDemoChoice::Chosen(((16, 14), Some(1)))
+        );
+        assert_eq!(
+            pick(&[((11, 10), Some(1)), ((13, 2), Some(1))]),
+            MapDemoChoice::Chosen(((13, 2), Some(1))),
+            "completed beats longer"
+        );
+        assert_eq!(pick(&[((7, 3), Some(1))]), MapDemoChoice::NoneCompleted);
+        assert_eq!(
+            pick(&[((13, 5), Some(1)), ((3, 13), Some(2))]),
+            MapDemoChoice::Conflicting(vec![((13, 5), Some(1)), ((3, 13), Some(2))])
+        );
+        assert_eq!(
+            pick(&[((13, 5), None), ((7, 3), Some(1))]),
+            MapDemoChoice::Conflicting(vec![((13, 5), None)]),
+            "a completed demo whose winner cannot be told settles nothing"
         );
     }
 }

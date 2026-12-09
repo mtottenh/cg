@@ -540,6 +540,7 @@ fn validator(state: &AppState) -> portal_api::adapters::DemoValidatorAdapter {
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
         Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool)),
+        Arc::clone(&state.server_reservation_repo),
         state.eligibility_service.clone(),
     )
 }
@@ -960,37 +961,120 @@ async fn admin_link(
     .status
 }
 
-/// One demo per map: a second demo on an occupied map is a conflict.
+/// Two demos of one participant-indexed map with config evidence: the
+/// partial first attempt (7-3) and the full replay (13-5), different
+/// players in each. Returns (match, p1, p2, partial, full, p1 accounts,
+/// p2 accounts).
+#[allow(clippy::type_complexity)]
+async fn two_demos_of_map_one(
+    app: &TestApp,
+    state: &AppState,
+    slug: &str,
+) -> (String, Uuid, Uuid, Uuid, Uuid, Vec<Uuid>, Vec<Uuid>) {
+    let (tid, mid, _, _) = create_tournament_with_matches(app, slug).await;
+    let (p1, p2) = sides(app, &mid).await;
+    let s1 = steams(&format!("{}1", slug.len() % 10), 3);
+    let s2 = steams(&format!("{}2", slug.len() % 10), 3);
+    played_reservation(app, state, &tid, &mid, config(p1, &s1, p2, &s2)).await;
+    let a = players(app, &format!("{slug}_a"), 3).await;
+    let b = players(app, &format!("{slug}_b"), 3).await;
+    let pick = |idx: [usize; 2]| -> Vec<(String, &'static str, Option<Uuid>)> {
+        let mut out = Vec::new();
+        for i in idx {
+            out.push((s1[i].clone(), "team_1", Some(a[i])));
+            out.push((s2[i].clone(), "team_2", Some(b[i])));
+        }
+        out
+    };
+    let partial = demo(
+        app,
+        &format!("{slug}_partial.dem"),
+        Utc::now() - Duration::hours(2),
+        ("team_1", 7),
+        ("team_2", 3),
+        &pick([0, 1]),
+    )
+    .await;
+    let full = demo(
+        app,
+        &format!("{slug}_full.dem"),
+        Utc::now() - Duration::hours(1),
+        ("team_1", 13),
+        ("team_2", 5),
+        &pick([0, 2]),
+    )
+    .await;
+    link(state, partial, &mid, Some(1)).await;
+    link(state, full, &mid, Some(1)).await;
+    (mid, p1, p2, partial, full, a, b)
+}
+
+/// A map can have several demos (an aborted attempt and the replay): both
+/// link as map 1, the map's lineup is the union of their players, a
+/// rebuild keeps it, and unlinking one leaves the other's players.
 #[tokio::test]
-async fn test_a_second_demo_for_a_linked_map_is_refused() {
+async fn test_several_demos_of_one_map_union_their_players() {
     let app = TestApp::new().await;
     let state = state_for(&app).await;
-    let (_tid, mid, _, _) = create_tournament_with_matches(&app, "dts-one-per-map").await;
-    let first = demo(&app, "dts_opm_1.dem", Utc::now(), ("A", 13), ("B", 2), &[]).await;
-    let second = demo(&app, "dts_opm_2.dem", Utc::now(), ("A", 13), ("B", 2), &[]).await;
-    link(&state, first, &mid, Some(1)).await;
-    let err = state
+    let (mid, p1, p2, partial, _full, a, b) =
+        two_demos_of_map_one(&app, &state, "dts-two-demos").await;
+    assert_eq!(link_numbers(&app, &mid).await, vec![Some(1), Some(1)]);
+
+    let check = |rows: &[(Uuid, Uuid, Option<i32>, bool, bool)], who: &[usize]| {
+        assert_eq!(rows.len(), who.len() * 2, "{rows:?}");
+        for &i in who {
+            assert!(
+                rows.iter()
+                    .any(|r| r.1 == a[i] && r.0 == p1 && r.2 == Some(1)),
+                "{rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|r| r.1 == b[i] && r.0 == p2 && r.2 == Some(1)),
+                "{rows:?}"
+            );
+        }
+    };
+    check(&demo_rows(&app, &mid).await, &[0, 1, 2]);
+    state
         .demo_service
-        .link_to_match(
-            portal_core::DemoId::from(second),
-            mid.parse().unwrap(),
-            Some(1),
-            portal_core::DemoLinkType::Manual,
-            None,
-        )
+        .rebuild_match_lineups(mid.parse().unwrap())
         .await
-        .expect_err("map 1 is taken");
-    assert!(
-        matches!(err, portal_core::DomainError::Conflict(_)),
-        "{err:?}"
-    );
-    // Another map, or no number, is fine.
-    link(&state, second, &mid, Some(2)).await;
+        .expect("rebuild");
+    check(&demo_rows(&app, &mid).await, &[0, 1, 2]);
+
+    state
+        .demo_service
+        .unlink_from_match(portal_core::DemoId::from(partial), mid.parse().unwrap())
+        .await
+        .expect("unlink");
+    check(&demo_rows(&app, &mid).await, &[0, 2]);
+}
+
+/// With two demos of a map in the claim, the validator checks the completed
+/// one (the series reconciler's rule): the partial 7-3 attempt is not
+/// reported as a score mismatch against the 13-5 result.
+#[tokio::test]
+async fn test_validator_checks_the_completed_demo_of_a_map() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (mid, p1, _p2, _partial, _full, _a, _b) =
+        two_demos_of_map_one(&app, &state, "dts-val-two").await;
+    let c = claim(&app, &mid, p1, (13, 5)).await;
+    let outcomes = validator(&state)
+        .validate_match_demos(mid.parse().unwrap(), c.into())
+        .await
+        .unwrap();
+    // Every player has an account and the completed demo agrees with the
+    // claim, so nothing is reported; checking the partial demo too would
+    // have reported a 7-3 score mismatch.
+    assert!(outcomes.is_empty(), "{outcomes:?}");
 }
 
 /// An unnumbered link can be given its map number by an admin re-link: the
-/// demo's lineup moves from the unnumbered rows to that map, and another
-/// demo's map number cannot be taken.
+/// demo's lineup moves from the unnumbered rows to that map. A second demo
+/// can join the same map (its players are added); the same number again is
+/// a conflict.
 #[tokio::test]
 async fn test_admin_relink_numbers_an_unnumbered_link() {
     let app = TestApp::new().await;
@@ -1036,23 +1120,20 @@ async fn test_admin_relink_numbers_an_unnumbered_link() {
     );
     assert!(unnumbered.iter().all(|r| r.1 != r1[0].0 && r.1 != r1[1].0));
 
-    // Map 1 is taken now; the same number again is a conflict too.
-    assert_eq!(
-        admin_link(&app, demos[1], &mid, Some(1)).await,
-        axum::http::StatusCode::CONFLICT
-    );
+    // Another demo may join map 1; re-linking to the number a link
+    // already has is a conflict.
     assert_eq!(
         admin_link(&app, demos[0], &mid, Some(1)).await,
         axum::http::StatusCode::CONFLICT
     );
     assert_eq!(
-        admin_link(&app, demos[1], &mid, Some(2)).await,
+        admin_link(&app, demos[1], &mid, Some(1)).await,
         axum::http::StatusCode::OK
     );
     let rows = demo_rows(&app, &mid).await;
     assert!(
-        rows.iter().all(|r| r.2.is_some()),
-        "no unnumbered rows left: {rows:?}"
+        rows.iter().all(|r| r.2 == Some(1)),
+        "both demos' players are map 1's, none unnumbered: {rows:?}"
     );
     assert_eq!(rows.len(), 8);
 }
@@ -1090,4 +1171,321 @@ async fn test_went_live_at_keeps_the_first_map() {
         (went_live - first).num_milliseconds().abs() < 5,
         "{went_live} vs {first}"
     );
+}
+
+// =============================================================================
+// Player records: profile W/L derived from the per-match ledger
+// =============================================================================
+
+/// `(steam, label, account)` demo players: `r1[i]` on `team_1`, `r2[i]` on
+/// `team_2`.
+fn team_players(
+    r1: &[(Uuid, String)],
+    r2: &[(Uuid, String)],
+    idx: &[usize],
+) -> Vec<(String, &'static str, Option<Uuid>)> {
+    let mut out = Vec::new();
+    for &i in idx {
+        out.push((r1[i].1.clone(), "team_1", Some(r1[i].0)));
+        out.push((r2[i].1.clone(), "team_2", Some(r2[i].0)));
+    }
+    out
+}
+
+/// A player's ledger row for the match: (outcome, registration).
+async fn ledger_row(
+    app: &TestApp,
+    match_id: &str,
+    player: Uuid,
+) -> Option<(Option<String>, Option<Uuid>)> {
+    sqlx::query_as(
+        "SELECT outcome, registration_id FROM player_match_stats_applied \
+         WHERE match_id = $1::uuid AND player_id = $2",
+    )
+    .bind(match_id)
+    .bind(player)
+    .fetch_optional(app.pool())
+    .await
+    .unwrap()
+}
+
+/// A player's CS2 record: (played, wins, losses, win streak, best streak).
+async fn record_of(app: &TestApp, player: Uuid) -> (i32, i32, i32, i32, i32) {
+    let game_id = get_game_id(app.pool(), "cs2").await;
+    sqlx::query_as(
+        "SELECT matches_played, wins, losses, win_streak, best_win_streak \
+         FROM player_game_profiles WHERE player_id = $1 AND game_id = $2",
+    )
+    .bind(player)
+    .bind(game_id)
+    .fetch_optional(app.pool())
+    .await
+    .unwrap()
+    .unwrap_or_default()
+}
+
+/// Record the match as won by `winner` (2-0 or 0-2) at `at`, then run what
+/// the completion's stats step runs: the match's record reconciliation.
+async fn complete_and_credit(
+    app: &TestApp,
+    state: &AppState,
+    match_id: &str,
+    winner: Uuid,
+    at: DateTime<Utc>,
+) -> portal_domain::entities::player_match_record::MatchRecordsReconciliation {
+    sqlx::query(
+        "UPDATE tournament_matches SET status = 'completed', completed_at = $3, \
+           winner_registration_id = $2, \
+           loser_registration_id = CASE WHEN participant1_registration_id = $2 \
+             THEN participant2_registration_id ELSE participant1_registration_id END, \
+           participant1_score = CASE WHEN participant1_registration_id = $2 THEN 2 ELSE 0 END, \
+           participant2_score = CASE WHEN participant1_registration_id = $2 THEN 0 ELSE 2 END \
+         WHERE id = $1::uuid",
+    )
+    .bind(match_id)
+    .bind(winner)
+    .bind(at)
+    .execute(app.pool())
+    .await
+    .unwrap();
+    state
+        .match_record_service
+        .reconcile_match(match_id.parse().unwrap(), false)
+        .await
+        .expect("reconcile")
+}
+
+/// JD Vance and Louj.: map 2's demo was parsed after the match completed,
+/// so its players were never credited. Now the lineup built after
+/// completion reconciles the match: they are credited with the result, and
+/// reconciling again changes nothing.
+#[tokio::test]
+async fn test_a_lineup_built_after_completion_is_credited() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-rec-late", at).await;
+    let map1 = demo(
+        &app,
+        "dts_rec_late_1.dem",
+        at,
+        ("team_1", 13),
+        ("team_2", 4),
+        &team_players(&r1, &r2, &[0, 1]),
+    )
+    .await;
+    link(&state, map1, &mid, Some(1)).await;
+    complete_and_credit(&app, &state, &mid, p1, at + Duration::hours(2)).await;
+    assert_eq!(
+        ledger_row(&app, &mid, r1[0].0).await,
+        Some((Some("win".into()), Some(p1)))
+    );
+    assert_eq!(
+        ledger_row(&app, &mid, r2[0].0).await,
+        Some((Some("loss".into()), Some(p2)))
+    );
+    assert_eq!(ledger_row(&app, &mid, r1[2].0).await, None);
+
+    // Map 2's demo lands after completion with two more players a side.
+    let map2 = demo(
+        &app,
+        "dts_rec_late_2.dem",
+        at + Duration::minutes(50),
+        ("team_1", 13),
+        ("team_2", 9),
+        &team_players(&r1, &r2, &[2, 3]),
+    )
+    .await;
+    link(&state, map2, &mid, Some(2)).await;
+    for i in [2, 3] {
+        assert_eq!(
+            ledger_row(&app, &mid, r1[i].0).await,
+            Some((Some("win".into()), Some(p1)))
+        );
+        assert_eq!(record_of(&app, r1[i].0).await, (1, 1, 0, 1, 1));
+        assert_eq!(
+            ledger_row(&app, &mid, r2[i].0).await,
+            Some((Some("loss".into()), Some(p2)))
+        );
+        assert_eq!(record_of(&app, r2[i].0).await, (1, 0, 1, 0, 0));
+    }
+    // The map-1 players are unchanged, and counted once.
+    assert_eq!(record_of(&app, r1[0].0).await, (1, 1, 0, 1, 1));
+
+    // Re-running is a no-op.
+    let again = state
+        .match_record_service
+        .reconcile_match(mid.parse().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!((again.added, again.changed, again.removed), (0, 0, 0));
+    assert_eq!(again.records.len(), 8);
+    assert!(again.players.iter().all(|p| !p.changed()), "{again:?}");
+}
+
+/// Kongu: the old lineup had him on the winning side; the rebuilt lineup
+/// puts him with the team he played for, which lost. His outcome flips and
+/// his record is recomputed: no win left behind.
+#[tokio::test]
+async fn test_a_player_moved_side_has_the_outcome_flipped() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-rec-moved", at).await;
+    let kongu = r2[0].0;
+    // The stale label-order lineup: Kongu among participant 1's players.
+    for (reg, player) in [(p1, r1[0].0), (p1, r1[1].0), (p1, kongu), (p2, r2[1].0)] {
+        sqlx::query(
+            "INSERT INTO match_lineups (match_id, registration_id, status, locked_at) \
+             VALUES ($1::uuid, $2, 'locked', NOW()) ON CONFLICT DO NOTHING",
+        )
+        .bind(&mid)
+        .bind(reg)
+        .execute(app.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO match_lineup_players (lineup_id, player_id, source, game_number, is_substitute, was_rostered) \
+             SELECT id, $3, 'demo', 1, false, true FROM match_lineups \
+             WHERE match_id = $1::uuid AND registration_id = $2",
+        )
+        .bind(&mid)
+        .bind(reg)
+        .bind(player)
+        .execute(app.pool())
+        .await
+        .unwrap();
+    }
+    complete_and_credit(&app, &state, &mid, p1, at + Duration::hours(2)).await;
+    assert_eq!(
+        ledger_row(&app, &mid, kongu).await,
+        Some((Some("win".into()), Some(p1)))
+    );
+    assert_eq!(record_of(&app, kongu).await, (1, 1, 0, 1, 1));
+
+    // The demo, linked, rebuilds map 1: Kongu played with participant 2.
+    let map1 = demo(
+        &app,
+        "dts_rec_moved_1.dem",
+        at,
+        ("team_1", 13),
+        ("team_2", 4),
+        &team_players(&r1, &r2, &[0, 1]),
+    )
+    .await;
+    link(&state, map1, &mid, Some(1)).await;
+    assert_eq!(
+        ledger_row(&app, &mid, kongu).await,
+        Some((Some("loss".into()), Some(p2)))
+    );
+    assert_eq!(record_of(&app, kongu).await, (1, 0, 1, 0, 0));
+}
+
+/// An admin override that reverses the winner flips every credited
+/// player's outcome and record.
+#[tokio::test]
+async fn test_a_result_override_flips_every_outcome() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let at = Utc::now() + Duration::hours(1);
+    let (mid, p1, p2, r1, r2) = scheduled_team_match(&app, "dts-rec-override", at).await;
+    let map1 = demo(
+        &app,
+        "dts_rec_override_1.dem",
+        at,
+        ("team_1", 13),
+        ("team_2", 4),
+        &team_players(&r1, &r2, &[0, 1]),
+    )
+    .await;
+    link(&state, map1, &mid, Some(1)).await;
+    complete_and_credit(&app, &state, &mid, p1, at + Duration::hours(2)).await;
+    assert_eq!(record_of(&app, r1[0].0).await, (1, 1, 0, 1, 1));
+
+    let tid: Uuid =
+        sqlx::query_scalar("SELECT tournament_id FROM tournament_matches WHERE id = $1::uuid")
+            .bind(&mid)
+            .fetch_one(app.pool())
+            .await
+            .unwrap();
+    app.post_json(
+        &format!("/v1/admin/tournaments/{tid}/matches/{mid}/result-override"),
+        &json!({
+            "participant1_score": 0,
+            "participant2_score": 2,
+            "reason": "The demo shows participant 2 won both maps.",
+        }),
+    )
+    .await
+    .assert_status(axum::http::StatusCode::OK);
+
+    for i in [0, 1] {
+        assert_eq!(
+            ledger_row(&app, &mid, r1[i].0).await,
+            Some((Some("loss".into()), Some(p1)))
+        );
+        assert_eq!(record_of(&app, r1[i].0).await, (1, 0, 1, 0, 0));
+        assert_eq!(
+            ledger_row(&app, &mid, r2[i].0).await,
+            Some((Some("win".into()), Some(p2)))
+        );
+        assert_eq!(record_of(&app, r2[i].0).await, (1, 1, 0, 1, 1));
+    }
+}
+
+/// Streaks are recomputed in completion order, whatever order the matches
+/// are reconciled in: a win completed first and a loss completed later is
+/// no current streak, best 1.
+#[tokio::test]
+async fn test_streaks_follow_completion_order() {
+    let app = TestApp::new().await;
+    let state = state_for(&app).await;
+    let (_, early, _, _) = create_tournament_with_matches(&app, "dts-streak-early").await;
+    let (_, late, _, _) = create_tournament_with_matches(&app, "dts-streak-late").await;
+    // Both tournaments register the dev player and an opponent: find the
+    // dev player's registration in each.
+    let player_of = |reg: Uuid| {
+        let pool = app.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT player_id FROM tournament_registrations WHERE id = $1",
+            )
+            .bind(reg)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (e1, e2) = sides(&app, &early).await;
+    let (l1, l2) = sides(&app, &late).await;
+    let (pe1, pe2, pl1) = (
+        player_of(e1).await,
+        player_of(e2).await,
+        player_of(l1).await,
+    );
+    let me = if pe1 == pl1 || pe1 == player_of(l2).await {
+        pe1
+    } else {
+        pe2
+    };
+    let me_early = if pe1 == me { e1 } else { e2 };
+    let other_late = if pl1 == me { l2 } else { l1 };
+
+    let day = Utc::now() - Duration::days(3);
+    // The later loss is reconciled first, the earlier win second.
+    complete_and_credit(&app, &state, &late, other_late, day + Duration::days(1)).await;
+    complete_and_credit(&app, &state, &early, me_early, day).await;
+    assert_eq!(record_of(&app, me).await, (2, 1, 1, 0, 1));
+    let first_last: (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT first_match_at, last_match_at FROM player_game_profiles \
+         WHERE player_id = $1 AND game_id = $2",
+    )
+    .bind(me)
+    .bind(get_game_id(app.pool(), "cs2").await)
+    .fetch_one(app.pool())
+    .await
+    .unwrap();
+    let close =
+        |a: Option<DateTime<Utc>>, b: DateTime<Utc>| (a.unwrap() - b).num_milliseconds().abs() < 5;
+    assert!(close(first_last.0, day) && close(first_last.1, day + Duration::days(1)));
 }

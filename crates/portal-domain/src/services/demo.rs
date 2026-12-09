@@ -34,18 +34,27 @@ use crate::repositories::tournament::{MatchLinkCandidate, TournamentMatchReposit
 /// validator).
 #[async_trait::async_trait]
 pub trait DemoLineupMaterializer: Send + Sync {
-    /// Build the demo lineup for `match_id` / `game_number` from `demo` and
-    /// all of its `players` (registered or not: the side of each demo team is
-    /// resolved from player evidence, which unregistered Steam IDs can carry
-    /// too). Replaces the map's demo rows for both sides. Returns how many
-    /// players were placed.
-    async fn materialize_from_demo(
+    /// Build the demo lineup of one map of `match_id` from `demos` (each
+    /// with all of its players, registered or not: the side of each demo
+    /// team is resolved from player evidence, which unregistered Steam IDs
+    /// can carry too).
+    ///
+    /// For a numbered map, `demos` must be EVERY demo linked to that map
+    /// (several are normal: a partial demo from before a restore plus the
+    /// full replay, an aborted attempt plus the overtime one). The map's rows
+    /// for both sides are replaced by the union of their players, so no demo
+    /// erases another's. The write is refused (`Ok(None)`) when the map's
+    /// links changed since `demos` was read; the caller reads them again.
+    ///
+    /// For the unnumbered map (`None`) rows are only ever added.
+    ///
+    /// Returns how many players were placed.
+    async fn materialize_game(
         &self,
         match_id: TournamentMatchId,
         game_number: Option<i32>,
-        demo: &Demo,
-        players: &[DemoPlayer],
-    ) -> Result<usize, DomainError>;
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<usize>, DomainError>;
 
     /// Delete every demo lineup row of one map of the match (`None`: the
     /// unnumbered rows). Returns the rows deleted.
@@ -59,6 +68,17 @@ pub trait DemoLineupMaterializer: Send + Sync {
     /// any more. Returns the rows deleted.
     async fn prune_demo_lineups(&self, match_id: TournamentMatchId) -> Result<u64, DomainError>;
 }
+
+/// A demo and all of its players, as handed to a [`DemoLineupMaterializer`].
+#[derive(Debug, Clone)]
+pub struct DemoWithPlayers {
+    pub demo: Demo,
+    pub players: Vec<DemoPlayer>,
+}
+
+/// How often a map's lineup is rebuilt when its links keep changing under
+/// it before the attempt is given up (and logged).
+const MAP_REBUILD_ATTEMPTS: usize = 5;
 
 /// Minimum steam-ID-overlap confidence required to auto-link a demo.
 const AUTO_LINK_MIN_CONFIDENCE: f32 = 0.6;
@@ -121,8 +141,11 @@ where
         self
     }
 
-    /// Materialize the demo lineup for a freshly-created link. Best-effort:
-    /// failures are logged, never fatal to the link.
+    /// Materialize the demo lineup for a freshly-created (or renumbered)
+    /// link. Best-effort: failures are logged, never fatal to the link.
+    ///
+    /// A numbered link rebuilds its whole map from every demo linked to it
+    /// ([`Self::rebuild_map_lineup`]); an unnumbered one adds its players.
     ///
     /// ⚠️ Attribution is deliberately NOT touched here (§0b correction
     /// 2026-07-24): attribution follows registration — a registered player in
@@ -135,10 +158,19 @@ where
         match_id: TournamentMatchId,
         game_number: Option<i32>,
     ) -> usize {
+        if let Some(game) = game_number {
+            return match self.rebuild_map_lineup(match_id, game).await {
+                Ok(placed) => placed,
+                Err(e) => {
+                    warn!(demo_id = %demo.id, match_id = %match_id, game_number = game,
+                        error = %e, "Lineup materialization failed");
+                    0
+                }
+            };
+        }
         let Some(materializer) = self.lineup_materializer.as_ref() else {
             return 0;
         };
-
         let players = match self.player_repo.find_by_demo(demo.id).await {
             Ok(p) => p,
             Err(e) => {
@@ -150,11 +182,12 @@ where
         if !players.iter().any(|p| p.player_id.is_some()) {
             return 0;
         }
-        match materializer
-            .materialize_from_demo(match_id, game_number, demo, &players)
-            .await
-        {
-            Ok(placed) => placed,
+        let demos = [DemoWithPlayers {
+            demo: demo.clone(),
+            players,
+        }];
+        match materializer.materialize_game(match_id, None, &demos).await {
+            Ok(placed) => placed.unwrap_or(0),
             Err(e) => {
                 warn!(demo_id = %demo.id, match_id = %match_id, error = %e, "Lineup materialization failed");
                 0
@@ -162,8 +195,82 @@ where
         }
     }
 
+    /// Rebuild one numbered map's demo lineup from every demo linked to it
+    /// (none: the map's rows are removed). Returns the players placed.
+    ///
+    /// The map's links are read, their demos resolved, and the union written
+    /// only if the links are still the same under the match's lineup lock;
+    /// a link added or removed meanwhile makes it read them again. So the
+    /// last writer always wrote every demo of the map.
+    pub async fn rebuild_map_lineup(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: i32,
+    ) -> Result<usize, DomainError> {
+        let Some(materializer) = self.lineup_materializer.as_ref() else {
+            return Ok(0);
+        };
+        for _ in 0..MAP_REBUILD_ATTEMPTS {
+            let mut demos = Vec::new();
+            for link in self.link_repo.find_by_match(match_id).await? {
+                if link.game_number != Some(game_number) {
+                    continue;
+                }
+                let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
+                    continue;
+                };
+                let players = self.player_repo.find_by_demo(demo.id).await?;
+                demos.push(DemoWithPlayers { demo, players });
+            }
+            if let Some(placed) = materializer
+                .materialize_game(match_id, Some(game_number), &demos)
+                .await?
+            {
+                return Ok(placed);
+            }
+        }
+        Err(DomainError::conflict(format!(
+            "Map {game_number} of match {match_id} kept changing its demos; lineup not rebuilt"
+        )))
+    }
+
+    /// Rebuild the unnumbered (`game_number = NULL`) demo lineup rows of a
+    /// match from the unnumbered links that remain. Not atomic: the rows are
+    /// cleared, then each link's players are added again.
+    async fn rebuild_unnumbered_lineup(
+        &self,
+        match_id: TournamentMatchId,
+    ) -> Result<(), DomainError> {
+        let Some(materializer) = self.lineup_materializer.as_ref() else {
+            return Ok(());
+        };
+        materializer.clear_demo_lineup_game(match_id, None).await?;
+        for link in self.link_repo.find_by_match(match_id).await? {
+            if link.game_number.is_some() {
+                continue;
+            }
+            if let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? {
+                self.materialize_lineup(&demo, match_id, None).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the lineup of one slot of a match: a numbered map, or the
+    /// unnumbered rows.
+    async fn rebuild_lineup_slot(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<(), DomainError> {
+        match game_number {
+            Some(game) => self.rebuild_map_lineup(match_id, game).await.map(|_| ()),
+            None => self.rebuild_unnumbered_lineup(match_id).await,
+        }
+    }
+
     /// Rebuild the demo-derived lineup of a match from every demo linked to
-    /// it. Returns (maps with a resolved player, players placed in total).
+    /// it. Returns (maps with a placed player, players placed in total).
     pub async fn rebuild_match_lineups(
         &self,
         match_id: TournamentMatchId,
@@ -171,13 +278,23 @@ where
         let mut maps = 0;
         let mut players = 0;
         let links = self.link_repo.find_by_match(match_id).await?;
-        for link in &links {
+        let mut numbered: Vec<i32> = links.iter().filter_map(|l| l.game_number).collect();
+        numbered.sort_unstable();
+        numbered.dedup();
+        // Each numbered map once, from all of its demos.
+        for game in numbered {
+            let n = self.rebuild_map_lineup(match_id, game).await?;
+            if n > 0 {
+                maps += 1;
+                players += n;
+            }
+        }
+        // Unnumbered links only ever add rows.
+        for link in links.iter().filter(|l| l.game_number.is_none()) {
             let Some(demo) = self.demo_repo.find_by_id(link.demo_id).await? else {
                 continue;
             };
-            let n = self
-                .materialize_lineup(&demo, link.match_id, link.game_number)
-                .await;
+            let n = self.materialize_lineup(&demo, match_id, None).await;
             if n > 0 {
                 maps += 1;
                 players += n;
@@ -511,11 +628,11 @@ where
     /// Set or change the map number of an existing link (admin re-link),
     /// and move its demo's lineup rows to the new map.
     ///
-    /// The old map's rows are cleared and rebuilt from the demos still on
-    /// it (for the unnumbered map: every remaining unnumbered link), then
-    /// this demo is materialized as the new map. A number another demo of the
-    /// match holds is a conflict; the same number is a conflict too (nothing
-    /// to change).
+    /// Both slots are rebuilt from the demos linked to them afterwards: the
+    /// old map from the demos still on it (the unnumbered rows from every
+    /// remaining unnumbered link), the new map from all of its demos, this
+    /// one included. Several demos may share a map number. The same number
+    /// is a conflict (nothing to change).
     #[instrument(skip(self))]
     pub async fn renumber_link(
         &self,
@@ -541,18 +658,8 @@ where
         let old = link.game_number;
         let updated = self.link_repo.set_game_number(link.id, game_number).await?;
 
-        if let Some(materializer) = self.lineup_materializer.as_ref() {
-            materializer.clear_demo_lineup_game(match_id, old).await?;
-            for other in self.link_repo.find_by_match(match_id).await? {
-                if other.game_number != old && other.demo_id != demo_id {
-                    continue;
-                }
-                if let Some(demo) = self.demo_repo.find_by_id(other.demo_id).await? {
-                    self.materialize_lineup(&demo, match_id, other.game_number)
-                        .await;
-                }
-            }
-        }
+        self.rebuild_lineup_slot(match_id, old).await?;
+        self.rebuild_lineup_slot(match_id, game_number).await?;
         info!(demo_id = %demo_id, match_id = %match_id, old = ?old, new = ?game_number,
             "Renumbered demo link");
         Ok(updated)
@@ -604,6 +711,13 @@ where
         };
 
         self.link_repo.delete(link.id).await?;
+
+        // The demo's players leave the map's lineup; the map's other demos
+        // keep theirs. Best-effort: the unlink itself has happened.
+        if let Err(e) = self.rebuild_lineup_slot(match_id, link.game_number).await {
+            warn!(demo_id = %demo_id, match_id = %match_id, game_number = ?link.game_number,
+                error = %e, "Rebuilding the map's lineup after an unlink failed");
+        }
 
         // If the demo's tournament stamp came from this match and no other
         // link still points at that tournament, clear it — otherwise stat
@@ -798,10 +912,10 @@ where
             existing.game_number
         } else {
             // The map number, when the demo's map is played exactly once in
-            // the series and that game has no demo yet (decided under the
-            // match's lock, with the insert). Otherwise the link stays
-            // unnumbered: its lineup rows are then only ever added to, never
-            // replaced (see `ReplaceDemoGameLineup`).
+            // the series (other demos of that game do not matter: a map can
+            // have several). Otherwise the link stays unnumbered: its lineup
+            // rows are then only ever added to, never replaced (see
+            // `ReplaceDemoGameLineup`).
             self.link_repo
                 .create_numbered_by_map(
                     CreateDemoMatchLink {

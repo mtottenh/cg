@@ -27,6 +27,7 @@ pub mod notification;
 pub mod permission;
 pub mod player_game_profile;
 pub mod player_match_history;
+pub mod player_match_record;
 pub mod player_mm_stats;
 pub mod player_rating_history;
 pub mod pug;
@@ -96,6 +97,7 @@ pub use notification::NotificationRepository;
 pub use permission::PermissionRepository;
 pub use player_game_profile::PlayerGameProfileRepository;
 pub use player_match_history::{CreatePlayerMatchHistory, PlayerMatchHistoryRepository};
+pub use player_match_record::PlayerMatchRecordRepository;
 pub use player_mm_stats::{AccumulateMatchStats, PlayerMmStatsRepository};
 pub use player_rating_history::{
     CreatePlayerRatingHistory, PlayerRatingHistoryRepository, RatingStats,

@@ -16,8 +16,8 @@ mod repl;
 #[cfg(feature = "scanner")]
 use commands::scan;
 use commands::{
-    api_key, audit, ban, bootstrap, db, demo, game, gameserver, league_team, player, role, seed,
-    user,
+    api_key, audit, ban, bootstrap, db, demo, game, gameserver, league_team, player, records, role,
+    seed, user,
 };
 use config::CliConfig;
 use output::OutputFormat;
@@ -65,6 +65,9 @@ pub enum Commands {
 
     /// Player profile management
     Player(player::PlayerCommand),
+
+    /// Player win/loss records (reconcile with lineups and results)
+    Records(records::RecordsCommand),
 
     /// Game configuration
     Game(game::GameCommand),
@@ -133,6 +136,7 @@ async fn main() -> Result<()> {
         Commands::User(cmd) => cmd.execute(&pool, cli.format).await?,
         Commands::Role(cmd) => cmd.execute(&pool, cli.format).await?,
         Commands::Player(cmd) => cmd.execute(&pool, cli.format).await?,
+        Commands::Records(cmd) => cmd.execute(&pool, cli.format).await?,
         Commands::Game(cmd) => cmd.execute(&pool, cli.format).await?,
         Commands::Gameserver(cmd) => cmd.execute(&pool, cli.format).await?,
         Commands::Db(cmd) => cmd.execute(&pool, cli.format).await?,

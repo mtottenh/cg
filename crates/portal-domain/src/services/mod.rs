@@ -15,6 +15,7 @@ pub mod notification;
 pub mod permission;
 pub mod player;
 pub mod player_game_profile;
+pub mod player_match_record;
 pub mod pug;
 pub mod settings_merge;
 pub mod steam_tracking;
@@ -26,7 +27,8 @@ pub use audit::{AuditService, ChangeContext, ChangeDetector, FieldChange};
 pub use award::{AwardService, CreateCustomAwardCommand, competition_ranks};
 pub use ban::BanService;
 pub use demo::{
-    CatalogResult, DemoLineupMaterializer, DemoPlayerInput, DemoService, ProcessUnlinkedResult,
+    CatalogResult, DemoLineupMaterializer, DemoPlayerInput, DemoService, DemoWithPlayers,
+    ProcessUnlinkedResult,
 };
 pub use demo_sides::DemoSideResolver;
 pub use discovered_match::DiscoveredMatchService;
@@ -40,6 +42,7 @@ pub use notification::{NotificationEvent, NotificationPage, NotificationService}
 pub use permission::PermissionService;
 pub use player::{PlayerSearchResult, PlayerService};
 pub use player_game_profile::PlayerGameProfileService;
+pub use player_match_record::{MatchRecordReconciler, MatchRecordService};
 pub use pug::{LockPlan, PugService, WheelDraw, WheelSegment};
 pub use steam_tracking::SteamTrackingService;
 pub use system_settings::SystemSettingsService;

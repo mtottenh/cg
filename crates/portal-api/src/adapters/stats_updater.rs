@@ -1,20 +1,18 @@
 //! Stats updater adapter for the match completion saga.
 //!
 //! Wraps the PlayerGameProfileService + PluginManager + demo repos to implement
-//! the MatchStatsUpdater trait. When demo data is available for a match, it builds
-//! a `DemoData` (game-agnostic), delegates to the plugin's `build_match_data_from_demo`
-//! to produce a `MatchData`, then calls `calculate_player_stats` for each player.
-//! When no demo data exists, it falls back to updating only win/loss/match counters.
+//! the MatchStatsUpdater trait. The win/loss counters come from reconciling the
+//! match's records (see `portal_domain::entities::player_match_record`). When
+//! demo data is available, it also builds a `DemoData` (game-agnostic), has the
+//! plugin produce a `MatchData`, and applies `calculate_player_stats` to each
+//! credited player's cumulative `game_specific_stats` once.
 
 use async_trait::async_trait;
 use portal_core::{DomainError, GameId, PlayerId, TournamentMatchId, TournamentRegistrationId};
 use portal_db::GameRepository;
 use portal_domain::entities::demo::{Demo, DemoPlayer, ParsedDemoMetadata};
 use portal_domain::repositories::demo::DemoMatchLinkRepository;
-use portal_domain::repositories::match_lineup::MatchLineupRepository;
-use portal_domain::repositories::tournament::{
-    TournamentMatchRepository, TournamentRegistrationRepository, TournamentRepository,
-};
+use portal_domain::repositories::tournament::{TournamentMatchRepository, TournamentRepository};
 use portal_domain::services::tournament::MatchStatsUpdater;
 use portal_plugins::PluginManager;
 use portal_plugins::types::{DemoData, DemoPlayerData, MatchData};
@@ -22,42 +20,38 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::{debug, warn};
 
-use crate::state::AppPlayerGameProfileService;
+use crate::state::{AppMatchRecordService, AppPlayerGameProfileService};
 
-/// Adapter that wraps PlayerGameProfileService + tournament repos + demo repos + PluginManager
-/// to implement MatchStatsUpdater.
-pub struct StatsUpdaterAdapter<TMR, TR, TRR, DMLR, LR> {
+/// Adapter that wraps the record service + tournament repos + demo repos +
+/// PluginManager to implement MatchStatsUpdater.
+pub struct StatsUpdaterAdapter<TMR, TR, DMLR> {
     match_repo: Arc<TMR>,
     tournament_repo: Arc<TR>,
-    registration_repo: Arc<TRR>,
     demo_link_repo: Arc<DMLR>,
-    lineup_repo: Arc<LR>,
     game_repo: GameRepository,
     profile_service: AppPlayerGameProfileService,
+    record_service: AppMatchRecordService,
     plugin_manager: Arc<PluginManager>,
 }
 
-impl<TMR, TR, TRR, DMLR, LR> StatsUpdaterAdapter<TMR, TR, TRR, DMLR, LR> {
+impl<TMR, TR, DMLR> StatsUpdaterAdapter<TMR, TR, DMLR> {
     /// Create a new adapter.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         match_repo: Arc<TMR>,
         tournament_repo: Arc<TR>,
-        registration_repo: Arc<TRR>,
         demo_link_repo: Arc<DMLR>,
-        lineup_repo: Arc<LR>,
         game_repo: GameRepository,
         profile_service: AppPlayerGameProfileService,
+        record_service: AppMatchRecordService,
         plugin_manager: Arc<PluginManager>,
     ) -> Self {
         Self {
             match_repo,
             tournament_repo,
-            registration_repo,
             demo_link_repo,
-            lineup_repo,
             game_repo,
             profile_service,
+            record_service,
             plugin_manager,
         }
     }
@@ -104,13 +98,11 @@ fn build_demo_data(
 }
 
 #[async_trait]
-impl<TMR, TR, TRR, DMLR, LR> MatchStatsUpdater for StatsUpdaterAdapter<TMR, TR, TRR, DMLR, LR>
+impl<TMR, TR, DMLR> MatchStatsUpdater for StatsUpdaterAdapter<TMR, TR, DMLR>
 where
     TMR: TournamentMatchRepository + 'static,
     TR: TournamentRepository + 'static,
-    TRR: TournamentRegistrationRepository + 'static,
     DMLR: DemoMatchLinkRepository + 'static,
-    LR: MatchLineupRepository + 'static,
 {
     async fn update_player_stats(
         &self,
@@ -167,107 +159,49 @@ where
             debug!(match_id = %match_id, "No demo data available — updating counters only");
         }
 
-        // 5. Resolve player IDs from registrations
-        let winner_reg = self
-            .registration_repo
-            .find_by_id(winner_registration_id)
-            .await?
-            .ok_or(DomainError::TournamentRegistrationNotFound(
-                winner_registration_id,
-            ))?;
-        let loser_reg = self
-            .registration_repo
-            .find_by_id(loser_registration_id)
-            .await?
-            .ok_or(DomainError::TournamentRegistrationNotFound(
-                loser_registration_id,
-            ))?;
-
-        // 6. Resolve who to credit on each side.
-        //
-        // P-58: credit team-match participation from the authoritative
-        // (demo-derived) lineup — who ACTUALLY played — not the whole roster.
-        // For an individual registration the "lineup" is just its player.
-        // Falls back to the registration's own player_id when no lineup exists
-        // (pre-cutover / no-demo path), preserving today's behaviour.
-        let winners = self
-            .credited_players(match_id, winner_registration_id, winner_reg.player_id)
-            .await;
-        let losers = self
-            .credited_players(match_id, loser_registration_id, loser_reg.player_id)
-            .await;
-
-        for player_id in &winners {
-            let new_stats = self
-                .calculate_new_stats(*player_id, game_id, &plugin, &match_data)
-                .await;
-            self.profile_service
-                .update_stats_after_match(
-                    *player_id, game_id, match_id, new_stats, true, false, false,
-                )
-                .await?;
-            debug!(player_id = %player_id, game_id = %game_id, "Updated winner stats");
-        }
-
-        for player_id in &losers {
-            let new_stats = self
-                .calculate_new_stats(*player_id, game_id, &plugin, &match_data)
-                .await;
-            self.profile_service
-                .update_stats_after_match(
-                    *player_id, game_id, match_id, new_stats, false, true, false,
-                )
-                .await?;
-            debug!(player_id = %player_id, game_id = %game_id, "Updated loser stats");
-        }
-
-        if winners.is_empty() && losers.is_empty() {
+        // 5. Reconcile the match's records: who is credited with which
+        // outcome is derived from the match row and its lineups (the
+        // registration's own player when it has no lineup), and the profile
+        // counters are recomputed from the ledger — never bumped blindly, so
+        // a later lineup or result change corrects them.
+        let reconciled = self.record_service.reconcile_match(match_id, false).await?;
+        if reconciled.records.is_empty() {
             warn!(
                 match_id = %match_id,
+                winner = %winner_registration_id,
+                loser = %loser_registration_id,
+                left_alone = reconciled.left_alone,
                 "No credited players — no lineup and no individual registration player"
             );
         }
 
+        // 6. The cumulative game stats, applied once per credited player.
+        for record in &reconciled.records {
+            let new_stats = self
+                .calculate_new_stats(record.player_id, game_id, &plugin, &match_data)
+                .await;
+            self.record_service
+                .apply_game_stats_once(record.player_id, game_id, match_id, &new_stats)
+                .await?;
+            debug!(player_id = %record.player_id, game_id = %game_id,
+                outcome = %record.outcome, "Updated player stats");
+        }
+
         Ok(())
     }
-}
 
-impl<TMR, TR, TRR, DMLR, LR> StatsUpdaterAdapter<TMR, TR, TRR, DMLR, LR>
-where
-    LR: MatchLineupRepository,
-{
-    /// The players to credit for a registration in this match (P-58).
-    ///
-    /// Prefers the authoritative demo-derived lineup (who actually played);
-    /// falls back to the registration's own `player_id` (individual
-    /// registrations, and pre-cutover team matches with no lineup).
-    async fn credited_players(
+    async fn reconcile_match_records(
         &self,
         match_id: TournamentMatchId,
-        registration_id: TournamentRegistrationId,
-        registration_player_id: Option<PlayerId>,
-    ) -> Vec<PlayerId> {
-        match self
-            .lineup_repo
-            .distinct_participants(match_id, registration_id)
+    ) -> Result<(), DomainError> {
+        self.record_service
+            .reconcile_match(match_id, false)
             .await
-        {
-            Ok(players) if !players.is_empty() => players,
-            Ok(_) => registration_player_id.into_iter().collect(),
-            Err(e) => {
-                warn!(
-                    match_id = %match_id,
-                    registration_id = %registration_id,
-                    error = %e,
-                    "Lineup participants lookup failed — falling back to registration player"
-                );
-                registration_player_id.into_iter().collect()
-            }
-        }
+            .map(|_| ())
     }
 }
 
-impl<TMR, TR, TRR, DMLR, LR> StatsUpdaterAdapter<TMR, TR, TRR, DMLR, LR>
+impl<TMR, TR, DMLR> StatsUpdaterAdapter<TMR, TR, DMLR>
 where
     DMLR: DemoMatchLinkRepository,
 {

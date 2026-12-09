@@ -33,9 +33,9 @@ use portal_db::{
     PgAdminServerCommandRepository, PgAgentCertRepository, PgApiKeyRepository,
     PgAvailabilityOverrideRepository, PgAvailabilityWindowRepository, PgAwardRepository,
     PgBanRepository, PgDemoMatchLinkRepository, PgDemoPlayerRepository,
-    PgDemoPlayerStatsRepository, PgDemoRepository, PgDemoUploadAttemptRepository,
-    PgDiscoveredMatchRepository, PgDisputeMessageRepository, PgDisputeRepository,
-    PgEntityChangeRepository, PgEvidenceRepository, PgForfeitRecordRepository,
+    PgDemoPlayerStatsRepository, PgDemoRepository, PgDemoSideEvidenceRepository,
+    PgDemoUploadAttemptRepository, PgDiscoveredMatchRepository, PgDisputeMessageRepository,
+    PgDisputeRepository, PgEntityChangeRepository, PgEvidenceRepository, PgForfeitRecordRepository,
     PgGameServerRepository, PgLeagueInvitationRepository, PgLeagueMemberRepository,
     PgLeagueRepository, PgLeagueSeasonParticipantRepository, PgLeagueSeasonRepository,
     PgLeagueTeamInvitationRepository, PgLeagueTeamMemberRepository, PgLeagueTeamRepository,
@@ -53,6 +53,7 @@ use portal_db::{
     PgVetoDelegateRepository, PgVetoLobbyMessageRepository, PgVetoSessionRepository,
     RoleRepository, StatsRepository,
 };
+use portal_domain::services::MatchRecordReconciler;
 use portal_domain::services::{
     AwardService, BanService, DemoService, DiscoveredMatchService, LeagueSeasonParticipantService,
     LeagueSeasonService, LeagueService, LeagueTeamInvitationService, LeagueTeamService,
@@ -103,6 +104,8 @@ pub type AppLeagueTeamInvitationService = LeagueTeamInvitationService<
 pub type AppLeagueSeasonParticipantService =
     LeagueSeasonParticipantService<PgLeagueSeasonParticipantRepository, PgLeagueSeasonRepository>;
 pub type AppPlayerGameProfileService = PlayerGameProfileService<PgPlayerGameProfileRepository>;
+pub type AppMatchRecordService =
+    portal_domain::services::MatchRecordService<portal_db::PgPlayerMatchRecordRepository>;
 pub type AppEligibilityService = portal_domain::services::EligibilityService<
     PgPlayerGameProfileRepository,
     PgPlayerRatingHistoryRepository,
@@ -137,6 +140,7 @@ pub type AppLineupService = LineupService<
     PgTournamentMatchRepository,
     PgTournamentRegistrationRepository,
     PgLeagueTeamMemberRepository,
+    PgDemoSideEvidenceRepository,
 >;
 pub type AppSchedulingService = SchedulingService<
     PgScheduleProposalRepository,
@@ -213,9 +217,7 @@ pub type AppVetoAuthorizationService = VetoAuthorizationService<
 pub type AppStatsUpdaterAdapter = StatsUpdaterAdapter<
     PgTournamentMatchRepository,
     PgTournamentRepository,
-    PgTournamentRegistrationRepository,
     PgDemoMatchLinkRepository,
-    PgMatchLineupRepository,
 >;
 pub type AppMatchCompletionSaga = MatchCompletionSaga<
     PgTournamentMatchRepository,
@@ -243,6 +245,8 @@ pub struct AppState {
     pub player_service: AppPlayerService,
     /// Player game profile service.
     pub player_game_profile_service: AppPlayerGameProfileService,
+    /// The profile win/loss ledger and its derived records.
+    pub match_record_service: AppMatchRecordService,
     /// Eligibility checking service (shared by league + tournament handlers).
     pub eligibility_service: AppEligibilityService,
     /// League service.
@@ -606,6 +610,9 @@ impl AppState {
             Arc::new(PgPlayerGameProfileRepository::new(db_pool.clone()));
         let player_game_profile_service =
             PlayerGameProfileService::new(Arc::clone(&player_game_profile_repo));
+        let match_record_service = portal_domain::services::MatchRecordService::new(Arc::new(
+            portal_db::PgPlayerMatchRecordRepository::new(db_pool.clone()),
+        ));
         let rating_history_repo = Arc::new(PgPlayerRatingHistoryRepository::new(db_pool.clone()));
         let eligibility_service = portal_domain::services::EligibilityService::new(
             PlayerGameProfileService::new(Arc::clone(&player_game_profile_repo)),
@@ -720,11 +727,28 @@ impl AppState {
         );
 
         let match_lineup_repo = Arc::new(PgMatchLineupRepository::new(db_pool.clone()));
+        let demo_side_evidence_repo = Arc::new(PgDemoSideEvidenceRepository::new(db_pool.clone()));
+        // Keeps the profile records: completion's stats step, and the
+        // reconciler every lineup or result change calls.
+        let stats_updater_adapter = Arc::new(StatsUpdaterAdapter::new(
+            Arc::clone(&tournament_match_repo),
+            Arc::clone(&tournament_repo),
+            Arc::new(PgDemoMatchLinkRepository::new(db_pool.clone())),
+            game_repo.clone(),
+            match_record_service.clone(),
+            Arc::clone(&plugin_manager),
+        ));
         let lineup_service = LineupService::new(
             Arc::clone(&match_lineup_repo),
             Arc::clone(&tournament_match_repo),
             Arc::clone(&tournament_registration_repo),
             Arc::clone(&league_team_member_repo),
+            Arc::clone(&demo_side_evidence_repo),
+        )
+        // A lineup built or rebuilt after completion corrects the players'
+        // win/loss records (and applies game stats still owed).
+        .with_record_reconciler(
+            Arc::clone(&stats_updater_adapter) as Arc<dyn MatchRecordReconciler>
         );
 
         let schedule_proposal_repo = Arc::new(PgScheduleProposalRepository::new(db_pool.clone()));
@@ -1043,20 +1067,13 @@ impl AppState {
             Arc::clone(&tournament_repo),
             Arc::clone(&tournament_registration_repo),
             Arc::clone(&league_team_member_repo),
+            Arc::clone(&demo_side_evidence_repo),
+            Arc::clone(&server_reservation_repo),
             eligibility_service.clone(),
         ));
         let review_creator_adapter =
             Arc::new(ReviewCreatorAdapter::new(result_review_service.clone()));
-        let stats_updater_adapter = Arc::new(StatsUpdaterAdapter::new(
-            Arc::clone(&tournament_match_repo),
-            Arc::clone(&tournament_repo),
-            Arc::clone(&tournament_registration_repo),
-            Arc::clone(&demo_match_link_repo),
-            Arc::clone(&match_lineup_repo),
-            game_repo.clone(),
-            player_game_profile_service.clone(),
-            Arc::clone(&plugin_manager),
-        ));
+
         let match_completion_saga = MatchCompletionSaga::new(
             Arc::clone(&tournament_match_repo),
             Arc::clone(&tournament_bracket_repo),
@@ -1080,6 +1097,7 @@ impl AppState {
             user_service,
             player_service,
             player_game_profile_service,
+            match_record_service,
             eligibility_service,
             league_service,
             league_season_service,

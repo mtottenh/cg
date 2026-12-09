@@ -116,7 +116,7 @@ pub struct UnrecognizedPlayer {
     pub player_name: String,
     /// Which team side this player was on in the demo.
     pub team_side: TeamSide,
-    /// The team number (1 or 2) in registration terms.
+    /// The team number (1 or 2) in registration terms; 0 when unknown.
     pub registration_side: i32,
 }
 
@@ -128,6 +128,10 @@ pub enum TeamSide {
     Team1,
     /// The second team (participant 2).
     Team2,
+    /// Not known: the demo's teams could not be mapped to the participants
+    /// (see `entities::demo_sides`), and the player's own evidence names no
+    /// single side. An admin decides.
+    Unknown,
 }
 
 impl std::fmt::Display for TeamSide {
@@ -135,6 +139,7 @@ impl std::fmt::Display for TeamSide {
         match self {
             Self::Team1 => write!(f, "team1"),
             Self::Team2 => write!(f, "team2"),
+            Self::Unknown => write!(f, "unknown"),
         }
     }
 }

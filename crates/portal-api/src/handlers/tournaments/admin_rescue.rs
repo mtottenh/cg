@@ -19,13 +19,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::extractors::{AuthenticatedUser, PermissionChecker, ValidatedJson};
 use crate::state::AppState;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use portal_core::TournamentMatchId;
 use portal_domain::repositories::match_rescue::RescueAudit;
 use serde::Deserialize;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use validator::Validate;
 
 /// Body of a rescue action that needs only a reason.
@@ -263,10 +263,11 @@ pub async fn admin_retry_completion(
     request_body = AdminRescueRequest,
     params(
         ("tournament_id" = String, Path, description = "Tournament ID"),
-        ("match_id" = String, Path, description = "Match ID")
+        ("match_id" = String, Path, description = "Match ID"),
+        RebuildLineupsQuery
     ),
     responses(
-        (status = 200, description = "Lineups rebuilt", body = DataResponse<LineupRebuildResponse>),
+        (status = 200, description = "Lineups rebuilt (or, with dry_run, what a rebuild would change)", body = DataResponse<LineupRebuildResponse>),
         (status = 400, description = "Invalid request", body = ApiError),
         (status = 401, description = "Unauthorized", body = ApiError),
         (status = 403, description = "Forbidden", body = ApiError),
@@ -281,6 +282,7 @@ pub async fn admin_rebuild_lineups(
     perm_checker: PermissionChecker,
     headers: HeaderMap,
     Path((_tournament_id, match_id)): Path<(String, String)>,
+    Query(query): Query<RebuildLineupsQuery>,
     ValidatedJson(req): ValidatedJson<AdminRescueRequest>,
 ) -> ApiResult<Json<DataResponse<LineupRebuildResponse>>> {
     let request_id = get_request_id(&headers);
@@ -288,8 +290,19 @@ pub async fn admin_rebuild_lineups(
     let match_id = parse_match_id(&match_id)?;
     let audit = audit(&auth, &req.reason)?;
 
-    let outcome = admin_rescue::rebuild_lineups(&state, match_id, &audit).await?;
+    let outcome =
+        admin_rescue::rebuild_lineups(&state, match_id, &audit, query.dry_run.unwrap_or(false))
+            .await?;
     Ok(Json(DataResponse::new(outcome, request_id)))
+}
+
+/// Query of the lineup rebuild.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RebuildLineupsQuery {
+    /// Report what the rebuild would change (lineup slots, player records)
+    /// and write nothing.
+    pub dry_run: Option<bool>,
 }
 
 /// Diagnose a match (admin, read-only).

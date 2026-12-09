@@ -299,6 +299,7 @@ async fn test_materialize_demo_lineup_tags_substitute() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
 
     let match_uuid: portal_core::TournamentMatchId = match_id.parse().unwrap();
@@ -445,6 +446,7 @@ async fn test_registered_players_keep_attribution() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let demo_service = portal_domain::services::DemoService::new(
         Arc::new(portal_db::PgDemoRepository::new(pool.clone())),
@@ -541,6 +543,7 @@ async fn test_participation_credited_from_lineup() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let match_tid: portal_core::TournamentMatchId = match_id.parse().unwrap();
     let reg1_tid: portal_core::TournamentRegistrationId = reg1.parse().unwrap();
@@ -555,21 +558,9 @@ async fn test_participation_credited_from_lineup() {
         .expect("materialize demo lineup");
 
     // Drive the real stats updater as the completion saga does.
-    let adapter = portal_api::adapters::StatsUpdaterAdapter::new(
-        Arc::new(portal_db::PgTournamentMatchRepository::new(pool.clone())),
-        Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
-        Arc::new(portal_db::PgTournamentRegistrationRepository::new(
-            pool.clone(),
-        )),
-        Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
-        Arc::new(portal_db::PgMatchLineupRepository::new(pool.clone())),
-        portal_db::GameRepository::new(pool.clone()),
-        portal_domain::services::PlayerGameProfileService::new(Arc::new(
-            portal_db::PgPlayerGameProfileRepository::new(pool.clone()),
-        )),
-        Arc::new(portal_plugins::PluginManager::new()),
-    );
+    let adapter = stats_updater(&pool);
     let reg2_tid: portal_core::TournamentRegistrationId = reg2.parse().unwrap();
+    complete_match_row(&pool, match_tid, reg1_tid, reg2_tid).await;
     adapter
         .update_player_stats(match_tid, reg1_tid, reg2_tid, false)
         .await
@@ -646,6 +637,7 @@ async fn materialize(
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     svc.materialize_demo_lineup(
         match_id.parse().unwrap(),
@@ -944,6 +936,7 @@ async fn test_participation_credited_from_declared_lineup_when_no_demo() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let match_tid: portal_core::TournamentMatchId = match_id.parse().unwrap();
     let reg1_tid: portal_core::TournamentRegistrationId = reg1.parse().unwrap();
@@ -965,20 +958,8 @@ async fn test_participation_credited_from_declared_lineup_when_no_demo() {
         .await
         .expect("declare lineup");
 
-    let adapter = portal_api::adapters::StatsUpdaterAdapter::new(
-        Arc::new(portal_db::PgTournamentMatchRepository::new(pool.clone())),
-        Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
-        Arc::new(portal_db::PgTournamentRegistrationRepository::new(
-            pool.clone(),
-        )),
-        Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
-        Arc::new(portal_db::PgMatchLineupRepository::new(pool.clone())),
-        portal_db::GameRepository::new(pool.clone()),
-        portal_domain::services::PlayerGameProfileService::new(Arc::new(
-            portal_db::PgPlayerGameProfileRepository::new(pool.clone()),
-        )),
-        Arc::new(portal_plugins::PluginManager::new()),
-    );
+    let adapter = stats_updater(&pool);
+    complete_match_row(&pool, match_tid, reg1_tid, reg2_tid).await;
     adapter
         .update_player_stats(match_tid, reg1_tid, reg2_tid, false)
         .await
@@ -1039,6 +1020,7 @@ async fn test_demo_lineup_outranks_a_stale_declared_lineup() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     let match_tid: portal_core::TournamentMatchId = match_id.parse().unwrap();
     let reg1_tid: portal_core::TournamentRegistrationId = reg1.parse().unwrap();
@@ -1058,20 +1040,8 @@ async fn test_demo_lineup_outranks_a_stale_declared_lineup() {
         .await
         .expect("materialize demo lineup");
 
-    let adapter = portal_api::adapters::StatsUpdaterAdapter::new(
-        Arc::new(portal_db::PgTournamentMatchRepository::new(pool.clone())),
-        Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
-        Arc::new(portal_db::PgTournamentRegistrationRepository::new(
-            pool.clone(),
-        )),
-        Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
-        Arc::new(portal_db::PgMatchLineupRepository::new(pool.clone())),
-        portal_db::GameRepository::new(pool.clone()),
-        portal_domain::services::PlayerGameProfileService::new(Arc::new(
-            portal_db::PgPlayerGameProfileRepository::new(pool.clone()),
-        )),
-        Arc::new(portal_plugins::PluginManager::new()),
-    );
+    let adapter = stats_updater(&pool);
+    complete_match_row(&pool, match_tid, reg1_tid, reg2_tid).await;
     adapter
         .update_player_stats(match_tid, reg1_tid, reg2_tid, false)
         .await
@@ -1148,6 +1118,7 @@ async fn test_lineup_rows_carry_player_names() {
             pool.clone(),
         )),
         Arc::new(portal_db::PgLeagueTeamMemberRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoSideEvidenceRepository::new(pool.clone())),
     );
     service
         .materialize_demo_lineup(
@@ -1185,4 +1156,39 @@ async fn test_lineup_rows_carry_player_names() {
     );
     // No avatar set: the field is omitted rather than null.
     assert!(row.get("avatar_url").is_none());
+}
+
+/// The stats updater the completion saga drives.
+fn stats_updater(pool: &sqlx::PgPool) -> portal_api::state::AppStatsUpdaterAdapter {
+    use std::sync::Arc;
+    portal_api::adapters::StatsUpdaterAdapter::new(
+        Arc::new(portal_db::PgTournamentMatchRepository::new(pool.clone())),
+        Arc::new(portal_db::PgTournamentRepository::new(pool.clone())),
+        Arc::new(portal_db::PgDemoMatchLinkRepository::new(pool.clone())),
+        portal_db::GameRepository::new(pool.clone()),
+        portal_domain::services::MatchRecordService::new(Arc::new(
+            portal_db::PgPlayerMatchRecordRepository::new(pool.clone()),
+        )),
+        Arc::new(portal_plugins::PluginManager::new()),
+    )
+}
+
+/// Record the match as completed, as the saga's earlier steps do before the
+/// stats step runs (the records are derived from the row).
+async fn complete_match_row(
+    pool: &sqlx::PgPool,
+    match_id: portal_core::TournamentMatchId,
+    winner: portal_core::TournamentRegistrationId,
+    loser: portal_core::TournamentRegistrationId,
+) {
+    sqlx::query(
+        "UPDATE tournament_matches SET status = 'completed', winner_registration_id = $2, \
+         loser_registration_id = $3, completed_at = NOW() WHERE id = $1",
+    )
+    .bind(match_id.as_uuid())
+    .bind(winner.as_uuid())
+    .bind(loser.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
 }

@@ -750,6 +750,78 @@ impl DemoMatchLinkRepository for PgDemoMatchLinkRepository {
         link_row_to_domain(row)
     }
 
+    async fn create_numbered_by_map(
+        &self,
+        link: CreateDemoMatchLink,
+        map_name: Option<String>,
+    ) -> Result<DemoMatchLink, DomainError> {
+        let internal =
+            |e: sqlx::Error| DomainError::internal(format!("Failed to auto-link demo: {e}"));
+        // The map number when the map is played exactly once in the series.
+        // The games of a series are fixed once it is played, so this needs no
+        // lock against the insert.
+        let game_number: Option<i32> =
+            match map_name.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                None => None,
+                Some(map) => {
+                    let games: Vec<i32> = sqlx::query_scalar(
+                        r"
+                    SELECT g.game_number
+                    FROM tournament_match_games g
+                    WHERE g.match_id = $1 AND lower(btrim(g.map_id)) = lower($2)
+                    ",
+                    )
+                    .bind(link.match_id.as_uuid())
+                    .bind(map)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(internal)?;
+                    match games[..] {
+                        [game] => Some(game),
+                        _ => None,
+                    }
+                }
+            };
+
+        let row = sqlx::query_as::<_, DemoMatchLinkRow>(
+            r"
+            INSERT INTO demo_match_links (demo_id, match_id, game_number, link_type, confidence_score, linked_by_user_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING *
+            ",
+        )
+        .bind(link.demo_id.as_uuid())
+        .bind(link.match_id.as_uuid())
+        .bind(game_number)
+        .bind(link.link_type.to_string())
+        .bind(link.confidence_score)
+        .bind(link.linked_by_user_id.map(|id| id.as_uuid()))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        link_row_to_domain(row)
+    }
+
+    async fn set_game_number(
+        &self,
+        id: DemoMatchLinkId,
+        game_number: Option<i32>,
+    ) -> Result<DemoMatchLink, DomainError> {
+        let row = sqlx::query_as::<_, DemoMatchLinkRow>(
+            "UPDATE demo_match_links SET game_number = $2 WHERE id = $1 RETURNING *",
+        )
+        .bind(id.as_uuid())
+        .bind(game_number)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::internal(format!("Failed to renumber demo match link: {e}")))?
+        .ok_or_else(|| DomainError::LookupFailed {
+            resource: "demo match link",
+            query: format!("id={id}"),
+        })?;
+        link_row_to_domain(row)
+    }
+
     async fn mark_validated(
         &self,
         id: DemoMatchLinkId,

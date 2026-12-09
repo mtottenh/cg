@@ -9,6 +9,7 @@ mod awards;
 mod bans;
 mod demo_evidence;
 mod demo_lineups;
+mod demo_team_sides;
 mod demo_upload_attempts;
 mod demos;
 mod dispute;

@@ -1199,7 +1199,8 @@ impl ServerReservationRepository for PgServerReservationRepository {
         at: DateTime<Utc>,
     ) -> Result<(), DomainError> {
         sqlx::query(
-            "UPDATE server_reservations SET status = 'live', went_live_at = $2, \
+            "UPDATE server_reservations SET status = 'live', \
+             went_live_at = COALESCE(went_live_at, $2), \
              updated_at = NOW() WHERE id = $1",
         )
         .bind(id.as_uuid())

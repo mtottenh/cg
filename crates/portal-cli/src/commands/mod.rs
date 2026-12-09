@@ -10,6 +10,7 @@ pub mod game;
 pub mod gameserver;
 pub mod league_team;
 pub mod player;
+pub mod records;
 pub mod role;
 pub mod seed;
 pub mod user;

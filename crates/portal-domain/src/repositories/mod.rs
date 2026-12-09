@@ -9,6 +9,7 @@ pub mod availability;
 pub mod award;
 pub mod ban;
 pub mod demo;
+pub mod demo_sides;
 pub mod demo_stats;
 pub mod demo_upload;
 pub mod discovered_match;
@@ -26,6 +27,7 @@ pub mod notification;
 pub mod permission;
 pub mod player_game_profile;
 pub mod player_match_history;
+pub mod player_match_record;
 pub mod player_mm_stats;
 pub mod player_rating_history;
 pub mod pug;
@@ -52,6 +54,7 @@ pub use demo::{
     CreateDemo, CreateDemoMatchLink, CreateDemoPlayer, DemoMatchLinkRepository,
     DemoMatchLinkWithData, DemoPlayerRepository, DemoRepository,
 };
+pub use demo_sides::DemoSideEvidenceRepository;
 pub use demo_stats::{
     CURRENT_EXTRACTOR_VERSION, DemoPlayerStatsRepository, DemoStatFact, LeaderboardEntry,
     LeaderboardQuery, LeaderboardScope, PlayerStatsEntry, PlayerStatsQuery, PlayerStatsSort,
@@ -89,11 +92,12 @@ pub use league_team::{
     UpdateLeagueTeam,
 };
 pub use match_lifecycle::{CreateMatchStatusLog, MatchStatusLogRepository};
-pub use match_lineup::{MatchLineupRepository, MaterializeDemoLineup};
+pub use match_lineup::{MatchLineupRepository, MaterializeDemoLineup, ReplaceDemoGameLineup};
 pub use notification::NotificationRepository;
 pub use permission::PermissionRepository;
 pub use player_game_profile::PlayerGameProfileRepository;
 pub use player_match_history::{CreatePlayerMatchHistory, PlayerMatchHistoryRepository};
+pub use player_match_record::PlayerMatchRecordRepository;
 pub use player_mm_stats::{AccumulateMatchStats, PlayerMmStatsRepository};
 pub use player_rating_history::{
     CreatePlayerRatingHistory, PlayerRatingHistoryRepository, RatingStats,

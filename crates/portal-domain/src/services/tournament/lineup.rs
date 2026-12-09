@@ -12,32 +12,59 @@
 use portal_core::types::{ParticipationStatus, TournamentMatchStatus};
 use portal_core::{DomainError, PlayerId, TournamentMatchId, TournamentRegistrationId, UserId};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::entities::demo::{Demo, DemoPlayer};
+use crate::entities::demo_sides::{DemoSideResolution, Placement, RegistrationSide};
+use crate::entities::map_result::{MapDemoChoice, MapWinRules, choose_map_demo};
 use crate::entities::match_lineup::{
     DeclareLineupCommand, LineupPlayerInput, MatchLineup, MatchLineupWithPlayers,
 };
+use crate::repositories::demo_sides::DemoSideEvidenceRepository;
 use crate::repositories::league_team::LeagueTeamMemberRepository;
-use crate::repositories::match_lineup::{MatchLineupRepository, MaterializeDemoLineup};
+use crate::repositories::match_lineup::{
+    MatchLineupRepository, MaterializeDemoLineup, ReplaceDemoGameLineup,
+};
 use crate::repositories::tournament::{
     TournamentMatchRepository, TournamentRegistrationRepository,
 };
+use crate::services::demo::DemoWithPlayers;
+use crate::services::demo_sides::{DemoSideResolver, demo_side_player};
+use crate::services::player_match_record::{MatchRecordReconciler, reconcile_best_effort};
 
 /// Service for declaring and reading match lineups.
-#[derive(Clone)]
-pub struct LineupService<LR, MR, RR, MMR> {
+pub struct LineupService<LR, MR, RR, MMR, SER> {
     lineup_repo: Arc<LR>,
     match_repo: Arc<MR>,
     registration_repo: Arc<RR>,
     member_repo: Arc<MMR>,
+    side_resolver: DemoSideResolver<SER>,
+    /// Reconciles a completed match's player records after its demo lineup
+    /// changes (a lineup built or rebuilt after completion). `None`: no
+    /// reconciliation (tests, tools).
+    record_reconciler: Option<Arc<dyn MatchRecordReconciler>>,
 }
 
-impl<LR, MR, RR, MMR> LineupService<LR, MR, RR, MMR>
+impl<LR, MR, RR, MMR, SER> Clone for LineupService<LR, MR, RR, MMR, SER> {
+    fn clone(&self) -> Self {
+        Self {
+            lineup_repo: Arc::clone(&self.lineup_repo),
+            match_repo: Arc::clone(&self.match_repo),
+            registration_repo: Arc::clone(&self.registration_repo),
+            member_repo: Arc::clone(&self.member_repo),
+            side_resolver: self.side_resolver.clone(),
+            record_reconciler: self.record_reconciler.clone(),
+        }
+    }
+}
+
+impl<LR, MR, RR, MMR, SER> LineupService<LR, MR, RR, MMR, SER>
 where
     LR: MatchLineupRepository,
     MR: TournamentMatchRepository,
     RR: TournamentRegistrationRepository,
     MMR: LeagueTeamMemberRepository,
+    SER: DemoSideEvidenceRepository,
 {
     /// Create a new lineup service.
     pub fn new(
@@ -45,13 +72,29 @@ where
         match_repo: Arc<MR>,
         registration_repo: Arc<RR>,
         member_repo: Arc<MMR>,
+        side_evidence_repo: Arc<SER>,
     ) -> Self {
         Self {
             lineup_repo,
             match_repo,
             registration_repo,
             member_repo,
+            side_resolver: DemoSideResolver::new(side_evidence_repo),
+            record_reconciler: None,
         }
+    }
+
+    /// Reconcile player records whenever a demo lineup changes.
+    #[must_use]
+    pub fn with_record_reconciler(mut self, reconciler: Arc<dyn MatchRecordReconciler>) -> Self {
+        self.record_reconciler = Some(reconciler);
+        self
+    }
+
+    /// Bring the match's player records in line with its changed lineup
+    /// (a no-op for a match that is not completed). Best-effort.
+    async fn reconcile_records(&self, match_id: TournamentMatchId) {
+        reconcile_best_effort(self.record_reconciler.as_ref(), match_id).await;
     }
 
     /// Declare (create or replace) the provisional lineup for a registration.
@@ -257,110 +300,312 @@ where
     }
 }
 
-#[async_trait::async_trait]
-impl<LR, MR, RR, MMR> crate::services::demo::DemoLineupMaterializer
-    for LineupService<LR, MR, RR, MMR>
+impl<LR, MR, RR, MMR, SER> LineupService<LR, MR, RR, MMR, SER>
 where
     LR: MatchLineupRepository,
     MR: TournamentMatchRepository,
     RR: TournamentRegistrationRepository,
     MMR: LeagueTeamMemberRepository,
+    SER: DemoSideEvidenceRepository,
 {
-    async fn materialize_from_demo(
+    /// Place one demo's resolved players on the match's sides. A player the
+    /// demo shows in no live round (warmup only) did not play the map, so
+    /// gets no slot; unknown rounds (older stats JSON) keep them.
+    fn place_demo_players(
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+        demo: &Demo,
+        players: &[DemoPlayer],
+        resolution: &DemoSideResolution,
+    ) -> Vec<(RegistrationSide, LineupPlayerInput)> {
+        if let Some(reason) = resolution.unresolved_reason() {
+            warn!(
+                match_id = %match_id,
+                demo_id = %demo.id,
+                game_number = ?game_number,
+                reason,
+                sides = %resolution.summary(),
+                "Demo teams not mapped to sides; placing only players whose own evidence names one side"
+            );
+        }
+
+        // Every resolved player of a demo team goes to that team's side,
+        // rostered or not: the lineup records who played, for whom.
+        let mut placed = Vec::new();
+        for p in players.iter().filter(|p| !p.stats.played_no_rounds()) {
+            let Some(player_id) = p.player_id else {
+                continue;
+            };
+            let who = demo_side_player(p);
+            let placement = resolution.place(&who);
+            let Some(side) = placement.side() else {
+                info!(
+                    match_id = %match_id,
+                    demo_id = %demo.id,
+                    player_id = %player_id,
+                    steam_id = %p.steam_id,
+                    team = ?p.team_name,
+                    "Demo player left out of the lineup: side unknown"
+                );
+                continue;
+            };
+            if matches!(placement, Placement::DemoTeam(_))
+                && resolution.rostered_on(&who, side.other())
+                && !resolution.rostered_on(&who, side)
+            {
+                // P-26 territory (playing against one's own roster). The
+                // demo wins for the lineup; the validator raises the review
+                // where the season enforces lineup rules.
+                warn!(
+                    match_id = %match_id,
+                    demo_id = %demo.id,
+                    player_id = %player_id,
+                    played_for = side.number(),
+                    rostered_for = side.other().number(),
+                    "Demo shows a rostered player playing for the other side; following the demo"
+                );
+            }
+            placed.push((
+                side,
+                LineupPlayerInput {
+                    player_id,
+                    was_rostered: resolution.rostered_on(&who, side),
+                    game_number,
+                    participation_status: ParticipationStatus::Confirmed,
+                },
+            ));
+        }
+        placed
+    }
+}
+
+/// Rounds a demo recorded (its final score's sum; 0 when unparsed).
+fn demo_rounds(demo: &Demo) -> i32 {
+    demo.metadata
+        .as_ref()
+        .map_or(0, |m| m.team1_score.saturating_add(m.team2_score))
+}
+
+/// The side that won the demo's map, when its teams map to the sides.
+fn demo_winner(demo: &Demo, resolution: &DemoSideResolution) -> Option<RegistrationSide> {
+    let meta = demo.metadata.as_ref()?;
+    let label = match meta.team1_score.cmp(&meta.team2_score) {
+        std::cmp::Ordering::Greater => &meta.team1_name,
+        std::cmp::Ordering::Less => &meta.team2_name,
+        std::cmp::Ordering::Equal => return None,
+    };
+    resolution.side_for_label(label)
+}
+
+/// One demo of a map, resolved.
+struct ResolvedDemo<'a> {
+    demo: &'a DemoWithPlayers,
+    resolution: DemoSideResolution,
+    rules: Option<MapWinRules>,
+}
+
+/// A map's demos in the order their placements win: a player two demos
+/// put on different sides takes the first's side.
+///
+/// A map's lineup is the union of the players with live rounds in ANY of
+/// its demos: a player who played live rounds in any attempt took part. The
+/// demo standing for the map ([`choose_map_demo`]: completed, agreeing,
+/// longest — the series reconciler's rule) comes first, so its sides win a
+/// conflict; the rest follow longest first. With no standing demo (none
+/// completed, or the completed ones disagree), longest first.
+///
+/// A fully restarted attempt is credited too (its players took part in an
+/// attempt nobody finished): restarts are rare and over-crediting them is
+/// the accepted trade-off. Demos cannot tell a restart from a restore: the
+/// parser numbers each demo's rounds from zero.
+fn lineup_demos<'a>(resolved: &'a [ResolvedDemo<'a>]) -> Vec<&'a ResolvedDemo<'a>> {
+    let mut by_length: Vec<&ResolvedDemo> = resolved.iter().collect();
+    by_length.sort_by_key(|d| std::cmp::Reverse(demo_rounds(&d.demo.demo)));
+    let rules = resolved.first().and_then(|d| d.rules);
+    let chosen = rules.and_then(|rules| {
+        let indexed: Vec<usize> = (0..resolved.len()).collect();
+        match choose_map_demo(
+            &indexed,
+            &rules,
+            |&i| {
+                resolved[i]
+                    .demo
+                    .demo
+                    .metadata
+                    .as_ref()
+                    .map_or((0, 0), |m| (m.team1_score, m.team2_score))
+            },
+            |&i| demo_winner(&resolved[i].demo.demo, &resolved[i].resolution),
+        ) {
+            MapDemoChoice::Chosen(i) => Some(i),
+            _ => None,
+        }
+    });
+    let Some(chosen) = chosen.map(|i| &resolved[i]) else {
+        return by_length;
+    };
+    let mut out = vec![chosen];
+    out.extend(by_length.into_iter().filter(|d| !std::ptr::eq(*d, chosen)));
+    out
+}
+
+impl<LR, MR, RR, MMR, SER> LineupService<LR, MR, RR, MMR, SER>
+where
+    LR: MatchLineupRepository,
+    MR: TournamentMatchRepository,
+    RR: TournamentRegistrationRepository,
+    MMR: LeagueTeamMemberRepository,
+    SER: DemoSideEvidenceRepository,
+{
+    /// The lineup rows one map would get from `demos` (see
+    /// [`crate::services::demo::DemoLineupMaterializer::materialize_game`]),
+    /// without writing them. `None` when the match lacks two participants.
+    pub async fn plan_game(
         &self,
         match_id: TournamentMatchId,
         game_number: Option<i32>,
-        demo_team1_name: Option<String>,
-        demo_team2_name: Option<String>,
-        players: Vec<crate::services::demo::DemoResolvedPlayer>,
-    ) -> Result<(), DomainError> {
-        // Runs for every season: the lineup records who actually played, which
-        // the match page shows. Enforcing the §0.4 lineup rules on it stays
-        // opt-in (`league_seasons.lineup_required`), checked by the demo
-        // validator, so building the lineup changes no result or review.
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<ReplaceDemoGameLineup>, DomainError> {
         let match_ = self
             .match_repo
             .find_by_id(match_id)
             .await?
             .ok_or(DomainError::TournamentMatchNotFound(match_id))?;
-        let Some(reg1) = match_.participant1_registration_id else {
-            return Ok(());
+        let (Some(reg1), Some(reg2)) = (
+            match_.participant1_registration_id,
+            match_.participant2_registration_id,
+        ) else {
+            return Ok(None);
         };
-        let Some(reg2) = match_.participant2_registration_id else {
-            return Ok(());
-        };
 
-        // Resolve each registration's team-season (None for individual/adhoc).
-        let ts1 = self
-            .registration_repo
-            .find_by_id(reg1)
-            .await?
-            .and_then(|r| r.team_season_id);
-        let ts2 = self
-            .registration_repo
-            .find_by_id(reg2)
-            .await?
-            .and_then(|r| r.team_season_id);
+        let mut resolved = Vec::new();
+        for d in demos {
+            if let Some((resolution, rules)) = self
+                .side_resolver
+                .resolve_with_rules(match_id, &d.demo, &d.players, game_number)
+                .await?
+            {
+                resolved.push(ResolvedDemo {
+                    demo: d,
+                    resolution,
+                    rules,
+                });
+            }
+        }
+        let used = lineup_demos(&resolved);
 
-        // Assign each resolved player to a side. Roster membership is
-        // authoritative; fall back to the demo's team-name for subs. A player we
-        // cannot place is dropped (attribution then de-scopes it — P-25).
-        let mut side1 = Vec::new();
-        let mut side2 = Vec::new();
-        for p in players {
-            let on_ts1 = match ts1 {
-                Some(ts) => self.member_repo.is_member(ts, p.player_id).await?,
-                None => false,
-            };
-            let on_ts2 = match ts2 {
-                Some(ts) => self.member_repo.is_member(ts, p.player_id).await?,
-                None => false,
-            };
-
-            let side = if on_ts1 && !on_ts2 {
-                Some(1)
-            } else if on_ts2 && !on_ts1 {
-                Some(2)
-            } else {
-                // Not rostered on exactly one side: infer from the demo team name.
-                infer_side(&p.demo_team_name, &demo_team1_name, &demo_team2_name)
-            };
-
-            match side {
-                Some(1) => side1.push(p.player_id),
-                Some(2) => side2.push(p.player_id),
-                _ => {}
+        let mut chosen: Vec<(RegistrationSide, LineupPlayerInput)> = Vec::new();
+        for d in used {
+            for (side, input) in Self::place_demo_players(
+                match_id,
+                game_number,
+                &d.demo.demo,
+                &d.demo.players,
+                &d.resolution,
+            ) {
+                match chosen.iter().find(|(_, c)| c.player_id == input.player_id) {
+                    None => chosen.push((side, input)),
+                    Some((kept, _)) if *kept != side => {
+                        warn!(
+                            match_id = %match_id,
+                            demo_id = %d.demo.demo.id,
+                            game_number = ?game_number,
+                            player_id = %input.player_id,
+                            kept = kept.number(),
+                            "Demos of one map put a player on different sides; keeping the standing demo's"
+                        );
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
-        if !side1.is_empty() {
-            self.materialize_demo_lineup(match_id, reg1, game_number, side1)
-                .await?;
+        let (mut side1, mut side2) = (Vec::new(), Vec::new());
+        for (side, input) in chosen {
+            match side {
+                RegistrationSide::One => side1.push(input),
+                RegistrationSide::Two => side2.push(input),
+            }
         }
-        if !side2.is_empty() {
-            self.materialize_demo_lineup(match_id, reg2, game_number, side2)
-                .await?;
-        }
-        Ok(())
+        Ok(Some(ReplaceDemoGameLineup {
+            match_id,
+            game_number,
+            demo_ids: demos.iter().map(|d| d.demo.id).collect(),
+            sides: vec![(reg1, side1), (reg2, side2)],
+        }))
     }
 }
 
-/// Infer a registration side (1 or 2) from the demo's team name for a player.
-///
-/// Returns `None` when neither team name matches — the caller drops the player
-/// rather than guessing a side (attribution then de-scopes them).
-fn infer_side(
-    player_team: &Option<String>,
-    demo_team1: &Option<String>,
-    demo_team2: &Option<String>,
-) -> Option<i32> {
-    let name = player_team.as_deref()?;
-    if demo_team1.as_deref() == Some(name) {
-        Some(1)
-    } else if demo_team2.as_deref() == Some(name) {
-        Some(2)
-    } else {
-        None
+#[async_trait::async_trait]
+impl<LR, MR, RR, MMR, SER> crate::services::demo::DemoLineupMaterializer
+    for LineupService<LR, MR, RR, MMR, SER>
+where
+    LR: MatchLineupRepository,
+    MR: TournamentMatchRepository,
+    RR: TournamentRegistrationRepository,
+    MMR: LeagueTeamMemberRepository,
+    SER: DemoSideEvidenceRepository,
+{
+    async fn materialize_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<usize>, DomainError> {
+        // Runs for every season: the lineup records who actually played, which
+        // the match page shows. Enforcing the §0.4 lineup rules on it stays
+        // opt-in (`league_seasons.lineup_required`), checked by the demo
+        // validator.
+        let Some(plan) = self.plan_game(match_id, game_number, demos).await? else {
+            return Ok(Some(0));
+        };
+        let placed: usize = plan.sides.iter().map(|(_, p)| p.len()).sum();
+        if !self.lineup_repo.replace_demo_game(plan).await? {
+            info!(match_id = %match_id, game_number = ?game_number,
+                "Map's demo links changed while its lineup was built; reading them again");
+            return Ok(None);
+        }
+        info!(
+            match_id = %match_id,
+            game_number = ?game_number,
+            demos = demos.len(),
+            placed,
+            "Materialized demo-derived lineup"
+        );
+        self.reconcile_records(match_id).await;
+        Ok(Some(placed))
+    }
+
+    async fn plan_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+        demos: &[DemoWithPlayers],
+    ) -> Result<Option<ReplaceDemoGameLineup>, DomainError> {
+        Self::plan_game(self, match_id, game_number, demos).await
+    }
+
+    async fn clear_demo_lineup_game(
+        &self,
+        match_id: TournamentMatchId,
+        game_number: Option<i32>,
+    ) -> Result<u64, DomainError> {
+        let cleared = self
+            .lineup_repo
+            .clear_demo_game(match_id, game_number)
+            .await?;
+        if cleared > 0 {
+            self.reconcile_records(match_id).await;
+        }
+        Ok(cleared)
+    }
+
+    async fn prune_demo_lineups(&self, match_id: TournamentMatchId) -> Result<u64, DomainError> {
+        let pruned = self.lineup_repo.prune_demo_games(match_id).await?;
+        if pruned > 0 {
+            self.reconcile_records(match_id).await;
+        }
+        Ok(pruned)
     }
 }
 

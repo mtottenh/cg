@@ -148,6 +148,24 @@ pub trait DemoMatchLinkRepository: Send + Sync {
         match_id: TournamentMatchId,
     ) -> Result<Vec<DemoMatchLink>, DomainError>;
 
+    /// Create an auto-link whose map number is taken from the series: the
+    /// one game of the match on `map_name` (case-insensitive), when the map
+    /// is played exactly once in the series. Otherwise the link is
+    /// unnumbered. Other demos already linked to that game do not matter (a
+    /// map can have several demos). `link.game_number` is ignored.
+    async fn create_numbered_by_map(
+        &self,
+        link: CreateDemoMatchLink,
+        map_name: Option<String>,
+    ) -> Result<DemoMatchLink, DomainError>;
+
+    /// Set or change a link's map number.
+    async fn set_game_number(
+        &self,
+        id: DemoMatchLinkId,
+        game_number: Option<i32>,
+    ) -> Result<DemoMatchLink, DomainError>;
+
     /// Links whose demo has players resolved to accounts but whose match has
     /// no demo-derived lineup rows for the link's game number yet, oldest
     /// first. Feeds the lineup backfill.
